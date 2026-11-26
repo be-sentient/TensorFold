@@ -33,21 +33,13 @@ fn check(name: []const u8, raw: []const u8, valid: bool) !void {
     try t.expect(std.mem.endsWith(u8, why.?, e.rule(name).forms));
 }
 
-<<<<<<< HEAD
-test "Flash Next strict env: the table holds all 55 settings: 35 switches, 13 integers, 3 reals, 4 structured" {
-=======
-test "Flash Next strict env: the table holds all 51 settings: 29 switches, 13 integers, 4 reals, 5 structured" {
->>>>>>> fix: preserve other families during Flash Next environment integration
+test "Flash Next strict env: the table holds all 57 settings: 35 switches, 13 integers, 4 reals, 5 structured" {
     var counts: [4]usize = @splat(0);
     for (e.rules) |r| if (r.scope == .flashnext) {
         try t.expect(std.mem.startsWith(u8, r.name, "TF_FLASHNEXT_") or std.mem.startsWith(u8, r.name, "FZ_") or std.mem.eql(u8, r.name, "TENSORFOLD_CHECKPOINT_SHA256") or std.mem.eql(u8, r.name, "TENSORFOLD_PREFILL_SHARE"));
         counts[@backingInt(group(r))] += 1;
     };
-<<<<<<< HEAD
-    try t.expectEqual([4]usize{ 35, 13, 3, 4 }, counts);
-=======
-    try t.expectEqual([4]usize{ 29, 13, 4, 5 }, counts);
->>>>>>> fix: preserve other families during Flash Next environment integration
+    try t.expectEqual([4]usize{ 35, 13, 4, 5 }, counts);
 }
 
 test "Flash Next strict env: unset and blank settings both read as the caller's default" {
