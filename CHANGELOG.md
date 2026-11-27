@@ -4,6 +4,8 @@ Each release's page on GitHub has its notes and measurements. See [the 1.0.0 rel
 
 ## Unreleased
 
+- GLM-5.3-Flash on CUDA: opt-in `TF_GLM_MTP_LAST_ROW=1` writes every proposing MTP decode row's latent/index state, then attends and runs FFN only for the last absorbed row. It uses the existing last-row kernels, expert selection and accumulation order for the consumed row; unset or `0`, host-paged KV and proposing prefill keep the full-row path. Distinct routed expert banks skipped per rank are `6.75 * sum((U_l(n) - U_l(1)))` MiB over the MoE layers, where `U_l(r)` is the union of routed experts used by `r` rows at layer `l`.
+
 - CUDA: Qwen with `--kv-cache fp8` gives the same tokens with the default `TF_QWEN_PDL` on as with it off; the FP8 RoPE kernel no longer starts before its head norms finish (#PR, fixes #5308). Thanks to @jojomondag for the report.
 
 - Tools: a device check that drafted output equals plain output under seeded sampling, on Metal and CUDA, for releases and PR qualification (#5249).
