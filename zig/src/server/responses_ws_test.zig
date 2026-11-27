@@ -23,8 +23,10 @@ pub const Fixture = struct {
 
     pub fn start(f: *Fixture, gpa: Allocator, io: std.Io, args: @import("cli.zig").Args) !void {
         f.* = .{ .gpa = gpa, .io = io, .env = .init(gpa), .slow = .{ .gpa = gpa, .io = io } };
-        try f.env.put("TENSORFOLD_NO_LIVE", "1");
-        try f.env.put("TF_DRAIN_S", "5");
+        if (!args.confidential) {
+            try f.env.put("TENSORFOLD_NO_LIVE", "1");
+            try f.env.put("TF_DRAIN_S", "5");
+        }
         f.thread = try d.startWith(gpa, io, &f.env, &f.slow, &f.tt, &f.x, args);
         f.port = d.listen_port.load(.acquire);
     }
@@ -345,6 +347,87 @@ test "Responses socket: a namespace tool is offered on the turn and kept through
     try testing.expectEqual(@as(usize, 1), kept.len);
     try testing.expectEqualStrings("weather", kept[0].strField("name").?);
     try testing.expectEqualStrings("get_weather", kept[0].get("tools").?.array[0].strField("name").?);
+    c.close();
+    try f.stop();
+}
+
+const confidential_message = "--confidential does not support background: true or previous_response_id";
+
+fn storedCount(srv: anytype, io: std.Io) [2]usize {
+    srv.store.mutex.lockUncancelable(io);
+    defer srv.store.mutex.unlock(io);
+    return .{ srv.store.entries.items.len, srv.store.bytes };
+}
+
+fn expectConfidentialHttp(a: Allocator, reply: client.Reply, param: []const u8) !void {
+    try testing.expectEqual(@as(u16, 400), reply.status);
+    const e = (try json.parse(a, reply.body)).ok.get("error").?;
+    try testing.expectEqualStrings("invalid_request_error", e.strField("type").?);
+    try testing.expect(e.get("code").? == .null);
+    try testing.expectEqualStrings(confidential_message, e.strField("message").?);
+    try testing.expectEqualStrings(param, e.strField("param").?);
+}
+
+fn expectConfidentialSocket(events: []Value, param: []const u8) !void {
+    try expectError(events, 400, "");
+    const e = client.last(events).get("error").?;
+    try testing.expectEqualStrings("invalid_request_error", e.strField("type").?);
+    try testing.expect(e.get("code").? == .null);
+    try testing.expectEqualStrings(confidential_message, e.strField("message").?);
+    try testing.expectEqualStrings(param, e.strField("param").?);
+}
+
+test "confidential: Responses HTTP and WebSocket retain nothing and refuse stored continuity" {
+    const log_level = testing.log_level;
+    testing.log_level = .err;
+    defer testing.log_level = log_level;
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var f: Fixture = undefined;
+    try f.start(testing.allocator, testing.io, .{ .confidential = true });
+    errdefer f.stop() catch {};
+    const io = f.io;
+    var c: Client = undefined;
+    try c.open(a, io, f.port, null);
+    errdefer c.close();
+    try testing.expectEqual(@as(u16, 101), c.status);
+    const srv = ws.test_server.load(.acquire).?;
+    const empty = storedCount(srv, io);
+    try testing.expectEqualDeep([2]usize{ 0, 0 }, empty);
+
+    const created = try client.http(a, io, f.port, "POST", "/v1/responses", null, "{\"input\":\"private HTTP turn\"}");
+    try testing.expectEqual(@as(u16, 200), created.status);
+    const first_value = (try json.parse(a, created.body)).ok;
+    try testing.expect(!first_value.get("store").?.bool);
+    const first = first_value.strField("id").?;
+    try testing.expectEqualDeep(empty, storedCount(srv, io));
+    const got = try client.http(a, io, f.port, "GET", try std.fmt.allocPrint(a, "/v1/responses/{s}", .{first}), null, "");
+    try testing.expectEqual(@as(u16, 404), got.status);
+    const explicit = try client.http(a, io, f.port, "POST", "/v1/responses", null, "{\"input\":\"explicit\",\"store\":true}");
+    try testing.expectEqual(@as(u16, 200), explicit.status);
+    try testing.expect(!(try json.parse(a, explicit.body)).ok.get("store").?.bool);
+    try testing.expectEqualDeep(empty, storedCount(srv, io));
+
+    try expectConfidentialHttp(a, try client.http(a, io, f.port, "POST", "/v1/responses", null, "{\"input\":\"bg\",\"background\":true}"), "background");
+    try expectConfidentialSocket(try c.turn(a, try create(a, "\"input\":\"bg\",\"background\":true")), "background");
+    const socket_events = try c.turn(a, try create(a, "\"input\":\"private socket turn\",\"store\":false"));
+    try expectCompleted(socket_events);
+    try testing.expect(!client.final(socket_events).get("store").?.bool);
+    const socket_first = client.final(socket_events).strField("id").?;
+    try testing.expectEqual(@as(usize, 0), srv.ws_cache_bytes.load(.acquire));
+    const socket_default = try c.turn(a, try create(a, "\"input\":\"socket default\""));
+    try expectCompleted(socket_default);
+    try testing.expect(!client.final(socket_default).get("store").?.bool);
+    try testing.expectEqual(@as(usize, 0), srv.ws_cache_bytes.load(.acquire));
+    try testing.expectEqualDeep(empty, storedCount(srv, io));
+
+    const continued = try std.fmt.allocPrint(a, "{{\"input\":\"next\",\"previous_response_id\":\"{s}\"}}", .{first});
+    try expectConfidentialHttp(a, try client.http(a, io, f.port, "POST", "/v1/responses", null, continued), "previous_response_id");
+    const socket_next = try create(a, try std.fmt.allocPrint(a, "\"input\":\"next\",\"store\":false,\"previous_response_id\":\"{s}\"", .{socket_first}));
+    try expectConfidentialSocket(try c.turn(a, socket_next), "previous_response_id");
+    try testing.expectEqualDeep(empty, storedCount(srv, io));
+    try testing.expectEqual(@as(usize, 0), srv.ws_cache_bytes.load(.acquire));
     c.close();
     try f.stop();
 }

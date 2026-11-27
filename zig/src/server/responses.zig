@@ -92,10 +92,10 @@ pub fn postGated(srv: *Server, conn: *Conn, a: Allocator, held: ?*request_gate.H
     // a restricted key is stateless here: checked before any stored conversation is read
     if (@import("auth_scope.zig").responseDenial(conn.key_scopes, body)) |why|
         return @import("auth_scope_reply.zig").deny(conn, false, why);
-    if (body.get("previous_response_id")) |p| if (p == .string and srv.background_jobs.running(srv.io, p.string, conn.key_digest))
-        return refuse(conn, a, "previous_response_id names a background response still in progress: poll it until it ends", 400, "previous_response_id");
+    if (srv.config.confidential) if (@import("confidential.zig").responsesParam(body)) |param| return refuse(conn, a, @import("confidential.zig").responses_message, 400, param);
+    if (body.get("previous_response_id")) |p| if (p == .string and srv.background_jobs.running(srv.io, p.string, conn.key_digest)) return refuse(conn, a, "previous_response_id names a background response still in progress: poll it until it ends", 400, "previous_response_id");
     const history: store_mod.History = .{ .store = &srv.store, .io = srv.io, .owner = conn.key_digest };
-    const t = translate_mod.translate(&cx, body, history) catch return refuse(conn, a, cx.message, 400, null);
+    const t = @import("confidential.zig").responsesStateless(srv.config.confidential, translate_mod.translate(&cx, body, history) catch return refuse(conn, a, cx.message, 400, null));
     if (t.background) return background.create(srv, conn, a, body, t, held);
     switch (turn(srv, a, conn, &cx, body, t, @import("responses_sink.zig").sse(conn), .{})) {
         .streamed => {},

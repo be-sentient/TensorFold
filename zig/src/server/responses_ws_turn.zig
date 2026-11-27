@@ -60,7 +60,7 @@ fn create(s: *Session, a: Allocator, body: Value) void {
         if (std.mem.eql(u8, status, k)) break true;
     } else false;
     const kept = done.status == 200 and ended;
-    if (kept) remember(s, a, lane, final.?, history.earlier, done.added) else if (done.status != 0) forget(s, body, lane);
+    if (kept and !s.srv.config.confidential) remember(s, a, lane, final.?, history.earlier, done.added) else if (done.status != 0) forget(s, body, lane);
     count(s, done.status, if (final) |f| f.strField("id") else null, lane, started);
 }
 
@@ -129,15 +129,17 @@ fn respond(s: *Session, a: Allocator, body: Value, lane: []const u8, history: *S
     defer entered.held.release();
     if (entered.refusal) |r| return refuse(s, stream_id, gateProblem(a, r));
     if (bodyDenial(s, s.conn.key_scopes, body)) |why| return refuse(s, stream_id, Problem.fromBody(a, 403, scope_reply.text(false, why)));
+    if (s.srv.config.confidential) if (@import("confidential.zig").responsesParam(body)) |param|
+        return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .message = @import("confidential.zig").responses_message, .param = param });
     if (json.truthyField(body, "background")) return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .message = "background: true is not supported on a socket: POST /v1/responses over HTTP, then poll GET /v1/responses/{id}", .param = "background" });
     const generate = body.get("generate") orelse Value{ .bool = true };
     if (generate != .bool) return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .message = "generate must be a boolean", .param = "generate" });
     for ([_][]const u8{ "type", "stream_id", "generate" }) |k| _ = body.object.orderedRemove(k);
     var cx: Cx = .{ .a = a };
-    var t = translate_mod.translate(&cx, body, history) catch |e| {
+    var t = @import("confidential.zig").responsesStateless(s.srv.config.confidential, translate_mod.translate(&cx, body, history) catch |e| {
         if (e == error.OutOfMemory) cx.message = "out of memory";
         return refuse(s, stream_id, .{ .status = 400, .kind = "invalid_request_error", .code = cx.code, .message = cx.message, .param = cx.param });
-    };
+    });
     // every socket response streams: the request's own ``stream`` is ignored
     t.chat.object.put(a, "stream", .{ .bool = true }) catch return refuse(s, stream_id, .{ .status = 500, .kind = "server_error", .message = "out of memory" });
     t.stream = true;

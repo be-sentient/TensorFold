@@ -17,6 +17,8 @@ const gpu = [_][]const u8{
 pub fn kept(args: cli.Args) ?[]const u8 {
     const checks = [_]struct { []const u8, bool }{
         .{ "--record", args.record != null },
+        .{ "--prompt-cache-gib", (args.prompt_cache_gib orelse 0) > 0 },
+        .{ "--checkpoint-slots", (args.checkpoint_slots orelse 0) > 0 },
         .{ "--prompt-cache-disk or --learn-conversations", args.learn_conversations },
         .{ "--learn", args.learn },
         .{ "--recall", args.recall },
@@ -33,6 +35,25 @@ pub fn kept(args: cli.Args) ?[]const u8 {
     };
     for (checks) |c| if (c[1]) return c[0];
     return null;
+}
+
+pub const responses_message = "--confidential does not support background: true or previous_response_id";
+
+/// The Responses field that needs retained state, checked before any history lookup.
+pub fn responsesParam(body: @import("json").Value) ?[]const u8 {
+    if (@import("json").truthyField(body, "background")) return "background";
+    if (body.get("previous_response_id")) |p| if (p != .null) return "previous_response_id";
+    return null;
+}
+
+/// A confidential turn has no server-side persistence, including its externally echoed flag.
+pub fn responsesStateless(on: bool, request: @import("responses_translate.zig").Request) @import("responses_translate.zig").Request {
+    var t = request;
+    if (on) {
+        t.store = false;
+        t.echo.getPtr("store").?.* = .{ .bool = false };
+    }
+    return t;
 }
 
 /// The refused variables `env` sets, sorted by name; their values are never read.
