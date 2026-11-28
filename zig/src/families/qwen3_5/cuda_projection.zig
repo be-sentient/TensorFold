@@ -61,8 +61,8 @@ pub fn project(e: *Engine, l: Proj, x: u64, xs: u64, out: u64, rows: usize, prom
         },
         else => {},
     }
-    if (prompt and e.int8.on) switch (l) {
-        // every prompt row of an int8 request takes int8; an exceptional chunk returns to the default precision
+    if (prompt and rows > 16 and e.int8.on) switch (l) {
+        // prompt chunks past 16 rows take async W4A8 int8; short chunks stay on exact bf16 lane_gemv
         .a4 => |q| if (try int8_prompt.projectRows(e, q, x, xs, out, rows, sums, params, k)) return else int8_prompt.fellBack(e),
         .an, .x3, .tfq3, .bf => {},
         .ql => unreachable,

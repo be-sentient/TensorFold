@@ -18,12 +18,78 @@ constexpr int MROPE = 3;  // an image row's t, h and w positions (cuda_round.zig
 // The model's widths: hidden, linear key heads, linear value heads, attention query and key/value heads, linear layers.
 struct Geo {
     int hid, nk, nv, qh, kvh, nl;
+    int gdn_mode;  // 0: fp32 (512 B/row), 1: q15_row (260 B/row), 2: q8_blk32 (144 B/row)
     __device__ int conv() const { return (2 * nk + nv) * DK; }  // q, k and v channels the convolution sees
-    __device__ size_t rec() const { return (size_t)nv * DK * DK; }  // floats of one layer's recurrence
+    __device__ size_t rec() const { return (size_t)nv * DK * DK; }  // floats of one layer's fp32 recurrence
+    __device__ size_t rec_bytes() const {
+        if (gdn_mode == 1) return (size_t)nv * DK * (DK * 2 + 4);
+        if (gdn_mode == 2) return (size_t)nv * DK * (DK + 16);
+        return (size_t)nv * DK * DK * 4;
+    }
     __device__ size_t conv_rows() const { return (size_t)(TAPS - 1) * conv(); }
     // a row's record of a linear layer: decay, strength and write a value head, key a key head, the tail after it
     __device__ size_t log_bytes() const { return (size_t)nv * 4 + (size_t)nv * DK * 4 + (size_t)nk * DK * 2 + conv_rows() * 2; }
 };
+
+// Load one 128-element GDN state row (32 lanes x 4 floats) from fp32, q15_row, or q8_blk32 storage into FP32 registers.
+__device__ __forceinline__ void gdn_load_row(const Geo& geo, unsigned long long rec_base, int layer, int hv, int dv,
+                                             int dk, float (&state)[4]) {
+    const unsigned char* base = reinterpret_cast<const unsigned char*>(rec_base) + (size_t)layer * geo.rec_bytes();
+    const size_t row_idx = (size_t)hv * DK + dv;
+    if (geo.gdn_mode == 0) {
+        const float4 v = *reinterpret_cast<const float4*>(base + (row_idx * DK + 4 * dk) * sizeof(float));
+        state[0] = v.x; state[1] = v.y; state[2] = v.z; state[3] = v.w;
+    } else if (geo.gdn_mode == 1) {
+        const int2 qv = *reinterpret_cast<const int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t));
+        const int16_t* q = reinterpret_cast<const int16_t*>(&qv);
+        const float sc = reinterpret_cast<const float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx];
+        state[0] = (float)q[0] * sc; state[1] = (float)q[1] * sc;
+        state[2] = (float)q[2] * sc; state[3] = (float)q[3] * sc;
+    } else {
+        const uint32_t qv = *reinterpret_cast<const uint32_t*>(base + row_idx * DK + 4 * dk);
+        const float sc = reinterpret_cast<const float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)];
+        state[0] = (float)(int8_t)(qv & 0xFFu) * sc;
+        state[1] = (float)(int8_t)((qv >> 8) & 0xFFu) * sc;
+        state[2] = (float)(int8_t)((qv >> 16) & 0xFFu) * sc;
+        state[3] = (float)(int8_t)((qv >> 24) & 0xFFu) * sc;
+    }
+}
+
+// Store one 128-element GDN state row (32 lanes x 4 floats) from FP32 registers into fp32, q15_row, or q8_blk32 storage.
+__device__ __forceinline__ void gdn_store_row(const Geo& geo, unsigned long long rec_base, int layer, int hv, int dv,
+                                              int dk, const float (&state)[4]) {
+    unsigned char* base = reinterpret_cast<unsigned char*>(rec_base) + (size_t)layer * geo.rec_bytes();
+    const size_t row_idx = (size_t)hv * DK + dv;
+    if (geo.gdn_mode == 0) {
+        *reinterpret_cast<float4*>(base + (row_idx * DK + 4 * dk) * sizeof(float)) =
+            make_float4(state[0], state[1], state[2], state[3]);
+    } else if (geo.gdn_mode == 1) {
+        float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float sc = amax * (1.0f / 32767.0f);
+        const float inv = amax > 1e-30f ? (32767.0f / amax) : 0.0f;
+        int16_t q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) q[i] = (int16_t)__float2int_rn(fminf(fmaxf(state[i] * inv, -32767.0f), 32767.0f));
+        *reinterpret_cast<int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t)) = *reinterpret_cast<const int2*>(q);
+        if (dk == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx] = sc;
+    } else {
+        float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
+#pragma unroll
+        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+        uint32_t packed = 0u;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            int qi = __float2int_rn(fminf(fmaxf(state[i] * inv, -127.0f), 127.0f));
+            packed |= (uint32_t)(uint8_t)(int8_t)qi << (8 * i);
+        }
+        *reinterpret_cast<uint32_t*>(base + row_idx * DK + 4 * dk) = packed;
+        if ((dk & 7) == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)] = sc;
+    }
+}
 
 // One stream's window in this forward: its state blocks, cache length before the window, and rows.
 struct Seg {

@@ -12,11 +12,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35k_apply(Geo geo, Seg sg,
     const int dk = threadIdx.x;
     const int dv = blockIdx.y * 4 + threadIdx.y;
     constexpr int PT = DK / 32;
-    const size_t at = ((size_t)hv * DK + dv) * DK + PT * dk;
-    float* st = reinterpret_cast<float*>(sg.rec) + (size_t)layer * geo.rec() + at;
     float state[PT];
-#pragma unroll
-    for (int i = 0; i < PT; i++) state[i] = st[i];
+    gdn_load_row(geo, sg.rec, layer, hv, dv, dk, state);
     for (int j = 0; j < path.n; j++) {
         const LogRow l = log_row(geo, sg, layer, path.rows[j]);
         const float g = l.g[hv], d = l.delta[hv * DK + dv];
@@ -26,8 +23,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35k_apply(Geo geo, Seg sg,
             state[i] = fmaf(bf(l.k[hk * DK + PT * dk + i]), d, state[i]);
         }
     }
-#pragma unroll
-    for (int i = 0; i < PT; i++) st[i] = state[i];
+    gdn_store_row(geo, sg.rec, layer, hv, dv, dk, state);
 }
 
 // Pending kept rows 0..n-1 into each linear layer's recurrence in order, with tf_q35k_apply's fp32 steps.
@@ -38,11 +34,8 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35k_apply_pend(Geo geo, Se
     const int dk = threadIdx.x;
     const int dv = blockIdx.y * 4 + threadIdx.y;
     constexpr int PT = DK / 32;
-    const size_t at = ((size_t)hv * DK + dv) * DK + PT * dk;
-    float* st = reinterpret_cast<float*>(sg.rec) + (size_t)layer * geo.rec() + at;
     float state[PT];
-#pragma unroll
-    for (int i = 0; i < PT; i++) state[i] = st[i];
+    gdn_load_row(geo, sg.rec, layer, hv, dv, dk, state);
     for (int j = 0; j < n; j++) {
         const LogRow l = pend_row(geo, sg.plog, layer, j);
         const float g = l.g[hv], d = l.delta[hv * DK + dv];
@@ -52,8 +45,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35k_apply_pend(Geo geo, Se
             state[i] = fmaf(bf(l.k[hk * DK + PT * dk + i]), d, state[i]);
         }
     }
-#pragma unroll
-    for (int i = 0; i < PT; i++) st[i] = state[i];
+    gdn_store_row(geo, sg.rec, layer, hv, dv, dk, state);
 }
 
 // Each linear layer's convolution tail as logged after window row `last`. Grid (nl, tail values / 256), 256 threads.

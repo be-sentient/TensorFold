@@ -17,14 +17,46 @@ pub const Fns = struct {
     topk_fn: Function,
     combine_fn: Function,
     router_tiles_fn: Function,
+    router_mma_decode_fn: ?Function = null,
+    router_mma_prompt_fn: ?Function = null,
+    scalar_router: bool = false,
 
     /// From the loaded moe module (kernels.moe).
     pub fn resolve(mod: Module) !Fns {
-        return .{ .router_fn = try mod.function("tf_moe_router"), .topk_fn = try mod.function("tf_moe_topk"), .combine_fn = try mod.function("tf_moe_combine"), .router_tiles_fn = try mod.function("tf_moe_router_tiles") };
+        const scalar = blk: {
+            const raw = @import("sys").environment.rawText("TF_ROUTER_SCALAR") orelse break :blk false;
+            break :blk std.mem.eql(u8, raw, "1");
+        };
+        return .{
+            .router_fn = try mod.function("tf_moe_router"),
+            .topk_fn = try mod.function("tf_moe_topk"),
+            .combine_fn = try mod.function("tf_moe_combine"),
+            .router_tiles_fn = try mod.function("tf_moe_router_tiles"),
+            .router_mma_decode_fn = try mod.function("tf_moe_router_mma_decode"),
+            .router_mma_prompt_fn = try mod.function("tf_moe_router_mma_prompt"),
+            .scalar_router = scalar,
+        };
     }
 
-    /// logits[r][e] = fp32 x[r] . w[e], the gate last; `params` word 2 caps rows; wide calls on the same-bits tiles.
+    /// logits[r][e] = fp32 x[r] . w[e], the gate last; `params` word 2 caps rows; BF16 Tensor Core MMA when aligned.
     pub fn route(f: Fns, s: Stream, x: u64, x_stride: usize, rows: usize, w: u64, logits: u64, dims: usize, count: usize, params: u64) !void {
+        if (!f.scalar_router and dims % 16 == 0 and x_stride % 8 == 0 and (x | w) % 16 == 0) {
+            if (f.router_mma_decode_fn != null and f.router_mma_prompt_fn != null) {
+                var a: launch_.Args = .{};
+                a.add(x);
+                a.add(int(x_stride));
+                a.add(w);
+                a.add(logits);
+                for ([_]usize{ rows, dims, count }) |v| a.add(int(v));
+                a.add(params);
+                if (rows >= 64) {
+                    const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((rows + 63) / 64), .y = @intCast((count + 31) / 32), .z = 1 }, .block = .{ .x = 128 }, .shared = 41472 };
+                    return launch_.launch(f.router_mma_prompt_fn.?, cfg, s, &a);
+                }
+                const cfg: launch_.Config = .{ .grid = .{ .x = @intCast((rows + 15) / 16), .y = @intCast((count + 31) / 32), .z = 1 }, .block = .{ .x = 128 }, .shared = 20736 };
+                return launch_.launch(f.router_mma_decode_fn.?, cfg, s, &a);
+            }
+        }
         if (tiled(x, x_stride, w, rows, dims)) return f.routeTiles(s, x, rows, w, logits, dims, count, params);
         var a: launch_.Args = .{};
         a.add(x);

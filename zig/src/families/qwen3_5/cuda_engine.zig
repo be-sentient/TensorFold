@@ -33,7 +33,7 @@ pub const argmaxSlices = scratch_memory.argmaxSlices;
 pub const most_window = Round.most_window; // maximum rows a stream's log holds
 pub const aligned = scratch_memory.aligned; // device allocations are 256-byte aligned
 /// qwen35.cuh's Geo.
-pub const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int };
+pub const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int, gdn_mode: c_int = 0 };
 const layers = @import("cuda_layers.zig");
 pub const Proj = layers.Proj;
 pub const Delta = layers.Delta;
@@ -193,7 +193,8 @@ pub const Engine = struct {
         e.tfq3 = null;
         e.d = d;
         e.g = g;
-        e.geo = .{ .hid = @intCast(g.hidden), .nk = @intCast(g.k_heads), .nv = @intCast(g.v_heads), .qh = @intCast(g.q_heads), .kvh = @intCast(g.kv_heads), .nl = @intCast(g.deltas()) };
+        e.geo = .{ .hid = @intCast(g.hidden), .nk = @intCast(g.k_heads), .nv = @intCast(g.v_heads), .qh = @intCast(g.q_heads), .kvh = @intCast(g.kv_heads), .nl = @intCast(g.deltas()), .gdn_mode = @intFromEnum(g.gdn_state) };
+        if (g.gdn_state != .fp32) std.log.info("qwen3_5: GDN recurrent state format = {s} ({d} B/layer, {d:.2} MiB/stream)", .{ @tagName(g.gdn_state), g.recBytes(), @as(f64, @floatFromInt(g.deltas() * g.recBytes())) / (1024.0 * 1024.0) });
         e.verify_rows = most_verify;
         e.kv8 = kv8;
         e.attention_all_rows = try @import("cuda_attention.zig").allRows();
@@ -434,8 +435,13 @@ pub const Engine = struct {
     }
 
     pub fn norm(e: *Engine, residual: bool, w: u64, rows: usize) !void {
+        return e.normSums(residual, w, rows, e.xs);
+    }
+
+    pub fn normSums(e: *Engine, residual: bool, w: u64, rows: usize, sums: u64) !void {
         if (@import("cuda_launch_trace.zig").active) |t| return t.note(.norm);
-        try e.runPdl(if (e.g.bf16) e.fns.norm_shift else e.fns.norm, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ e.h, if (residual) e.r else @as(u64, 0), w, e.x, e.g.eps, @as(c_int, @intCast(e.g.hidden)), e.tables.ptr + params_at, e.xs });
+        const f = if (e.g.bf16) e.fns.norm_shift else if (e.g.hidden == 2048) e.fns.norm_2k else e.fns.norm;
+        try e.runPdl(f, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ e.h, if (residual) e.r else @as(u64, 0), w, e.x, e.g.eps, @as(c_int, @intCast(e.g.hidden)), e.tables.ptr + params_at, sums });
     }
 
     /// Refuse the whole frame before settling any prior window or launching work.

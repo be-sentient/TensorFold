@@ -183,6 +183,60 @@ extern "C" __global__ void __launch_bounds__(256) tf_q35_norm_shift(__nv_bfloat1
     norm_rows<true>(H, R, W, X, eps, D, P, XS);
 }
 
+// Register-direct RMSNorm for D == 2048 (8 bf16/thread x 256 threads): 32 B SMEM vs 16 KB, 1 barrier, warp-shuffle group sums.
+extern "C" __global__ void __launch_bounds__(256) tf_q35_norm_2k(__nv_bfloat16* __restrict__ H, const __nv_bfloat16* __restrict__ R,
+                                                                  const __nv_bfloat16* __restrict__ W, __nv_bfloat16* __restrict__ X, float eps,
+                                                                  int D, const int* __restrict__ P, float* __restrict__ XS) {
+    qwen_pdl::enter();
+    __shared__ float red[8];
+    if (past_rows(P, blockIdx.x)) return;
+    const size_t row = blockIdx.x;
+    const int t = threadIdx.x;
+    const int d = t * 8;
+    const size_t at = row * 2048 + d;
+    const uint4 wv = *reinterpret_cast<const uint4*>(W + d);
+    uint4 hw = *reinterpret_cast<const uint4*>(H + at);
+    __nv_bfloat16* hb = reinterpret_cast<__nv_bfloat16*>(&hw);
+    if (R != nullptr) {
+        const uint4 rw = *reinterpret_cast<const uint4*>(R + at);
+        const __nv_bfloat16* rb = reinterpret_cast<const __nv_bfloat16*>(&rw);
+#pragma unroll
+        for (int k = 0; k < 8; k++) hb[k] = __float2bfloat16_rn(bf(hb[k]) + bf(rb[k]));
+        *reinterpret_cast<uint4*>(H + at) = hw;
+    }
+    float sq = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const float h = bf(hb[k]);
+        sq = fmaf(h, h, sq);
+    }
+    sq = warp_sum(sq);
+    if ((t & 31) == 0) red[t >> 5] = sq;
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; i++) sum += red[i];
+    const float scale = rsqrtf(sum * (1.0f / 2048.0f) + eps);
+    const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+    uint4 xw;
+    __nv_bfloat16* xb = reinterpret_cast<__nv_bfloat16*>(&xw);
+    float gs = 0.0f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+        const __nv_bfloat16 xk = __float2bfloat16_rn(bf(wb[k]) * (bf(hb[k]) * scale));
+        xb[k] = xk;
+        if (XS != nullptr) gs += bf(xk);
+    }
+    *reinterpret_cast<uint4*>(X + at) = xw;
+    if (XS != nullptr) {
+        // 8 consecutive threads = 64 elements = 1 group!
+        gs += __shfl_xor_sync(0xffffffffu, gs, 1);
+        gs += __shfl_xor_sync(0xffffffffu, gs, 2);
+        gs += __shfl_xor_sync(0xffffffffu, gs, 4);
+        if ((t & 7) == 0) XS[row * 32 + (t >> 3)] = gs;
+    }
+}
+
 // 64-group sums of bf16 rows D wide (the decode projections' input sums). Grid (rows, groups / 64), a thread a group.
 extern "C" __global__ void __launch_bounds__(64) tf_q35_sums(const __nv_bfloat16* __restrict__ X, float* __restrict__ XS, int D, const int* __restrict__ P) {
     if (past_rows(P, blockIdx.x)) return;
@@ -273,7 +327,7 @@ extern "C" __global__ void tf_q35_conv_commit(Geo geo, const __nv_bfloat16* __re
         // gdn_pre logged each row's tail
         if (sg.rows != 1) return;
         if (sg.before != 0) {
-            __nv_bfloat16* before = reinterpret_cast<__nv_bfloat16*>(sg.before + geo.nl * geo.rec() * sizeof(float)) + (size_t)layer * geo.conv_rows();
+            __nv_bfloat16* before = reinterpret_cast<__nv_bfloat16*>(sg.before + (size_t)geo.nl * geo.rec_bytes()) + (size_t)layer * geo.conv_rows();
             for (int r = 0; r < TAPS - 1; ++r) before[(size_t)r * C + c] = CS[(size_t)r * C + c];
         }
     }
@@ -298,12 +352,9 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35_gdn_chain(Geo geo, cons
     const int dk = threadIdx.x;
     const int dv = blockIdx.y * 4 + threadIdx.y;
     constexpr int PT = DK / 32;
-    const size_t at = ((size_t)hv * DK + dv) * DK + PT * dk;
-    float* st = reinterpret_cast<float*>(sg.rec) + (size_t)layer * geo.rec() + at;
     const bool record = recorded(P);
     float state[PT];
-#pragma unroll
-    for (int i = 0; i < PT; i++) state[i] = st[i];
+    gdn_load_row(geo, sg.rec, layer, hv, dv, dk, state);
     int prev = -1;  // the row the registers' state follows
     // row r's inputs, loaded while row r - 1 computes
     float kn[PT], qn[PT], vn = 0.0f, gn = 0.0f, bn = 0.0f;
@@ -340,8 +391,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35_gdn_chain(Geo geo, cons
             int anc[MAXW];
             int n = 0;
             for (int a = parent; a >= 0; a = rowpar[a]) anc[n++] = a;
-#pragma unroll
-            for (int i = 0; i < PT; i++) state[i] = st[i];
+            gdn_load_row(geo, sg.rec, layer, hv, dv, dk, state);
             for (int j = n - 1; j >= 0; j--) {
                 const int a = anc[j];
                 const float ga = g[a * NV + hv], da = log_row(geo, sg, layer, a - sg.row0).delta[hv * DK + dv];
@@ -381,8 +431,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_q35_gdn_chain(Geo geo, cons
         }
     }
     if (record && sg.rows != 1) return;
-#pragma unroll
-    for (int i = 0; i < PT; i++) st[i] = state[i];
+    gdn_store_row(geo, sg.rec, layer, hv, dv, dk, state);
 }
 
 // out = bf16(silu(z) * bf16(w * rmsnorm(y))) per linear value head; rows nv * DK wide. Grid (1, nv, rows), a warp each.

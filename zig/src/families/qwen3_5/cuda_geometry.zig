@@ -69,8 +69,19 @@ pub const Kinds = struct {
     }
 };
 
+/// Persistent GDN recurrent state storage format (TF_GDN_STATE=fp32|q15|q8).
+pub const GdnState = enum(u8) { fp32 = 0, q15 = 1, q8 = 2 };
+
+pub fn gdnStateFromEnv() GdnState {
+    const raw = @import("sys").environment.rawText("TF_GDN_STATE") orelse return .fp32;
+    if (std.mem.eql(u8, raw, "q15")) return .q15;
+    if (std.mem.eql(u8, raw, "q8")) return .q8;
+    return .fp32;
+}
+
 pub const Geometry = struct {
     pocket: usize = 0,
+    gdn_state: GdnState = .fp32,
     hidden: usize,
     intermediate: usize,
     layers: usize,
@@ -120,6 +131,7 @@ pub const Geometry = struct {
             g.bf16 = false;
             g.kinds = .{};
         }
+        g.gdn_state = gdnStateFromEnv();
         return g;
     }
 
@@ -203,9 +215,13 @@ pub const Geometry = struct {
         return g.layers - g.deltas();
     }
 
-    /// Bytes of one linear layer's recurrence (fp32) and convolution tail (bf16).
+    /// Bytes of one linear layer's recurrence (fp32, q15_row, or q8_blk32) and convolution tail (bf16).
     pub fn recBytes(g: Geometry) usize {
-        return g.v_heads * dk * dk * 4;
+        return switch (g.gdn_state) {
+            .fp32 => g.v_heads * dk * dk * 4,
+            .q15 => g.v_heads * dk * (dk * 2 + 4),
+            .q8 => g.v_heads * dk * (dk + 16),
+        };
     }
 
     pub fn convBytes(g: Geometry) usize {

@@ -37,14 +37,10 @@ __device__ __forceinline__ void q35_slots(Geo geo, const __nv_bfloat16* q, const
     const int dk = threadIdx.x, dv0 = (blockIdx.y * 4 + threadIdx.y) * R;
     constexpr int PT = DK / 32;
     static_assert(PT == 4, "a lane's four state entries are one float4 slot");
-    const size_t at = ((size_t)hv * DK + dv0) * DK + PT * dk;  // row r's entries are r * DK further
-    float* st = reinterpret_cast<float*>(sg.rec) + (size_t)layer * geo.rec() + at;
     float4* slots = kept[threadIdx.y];
     float root[R][PT], state[R][PT];
 #pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int i = 0; i < PT; ++i) root[r][i] = st[r * DK + i];
+    for (int r = 0; r < R; ++r) gdn_load_row(geo, sg.rec, layer, hv, dv0 + r, dk, root[r]);
     // pending kept rows into the loaded state: tf_q35k_apply's steps in row order, eight rows' loads in flight
     const int pn = sg.pn < 0 ? -sg.pn : sg.pn;
     if (pn > 0) {
@@ -77,9 +73,7 @@ __device__ __forceinline__ void q35_slots(Geo geo, const __nv_bfloat16* q, const
     }
     if (sg.rows == 1 && sg.before != 0)
 #pragma unroll
-        for (int r = 0; r < R; ++r)
-#pragma unroll
-            for (int i = 0; i < PT; ++i) reinterpret_cast<float*>(sg.before)[(size_t)layer * geo.rec() + at + r * DK + i] = root[r][i];
+        for (int r = 0; r < R; ++r) gdn_store_row(geo, sg.before, layer, hv, dv0 + r, dk, root[r]);
     const bool record = recorded(P);
     // row inputs as stored, the next row's loaded while this one computes
     struct In { uint2 k, q; __nv_bfloat16 v[R], beta; float g; };
@@ -187,15 +181,11 @@ __device__ __forceinline__ void q35_slots(Geo geo, const __nv_bfloat16* q, const
         // a committing count: the state with the pending rows landed (the window's own rows wait for keep)
         if (sg.pn > 0)
 #pragma unroll
-            for (int r = 0; r < R; ++r)
-#pragma unroll
-                for (int i = 0; i < PT; ++i) st[r * DK + i] = root[r][i];
+            for (int r = 0; r < R; ++r) gdn_store_row(geo, sg.rec, layer, hv, dv0 + r, dk, root[r]);
         return;
     }
 #pragma unroll
-    for (int r = 0; r < R; ++r)
-#pragma unroll
-        for (int i = 0; i < PT; ++i) st[r * DK + i] = state[r][i];
+    for (int r = 0; r < R; ++r) gdn_store_row(geo, sg.rec, layer, hv, dv0 + r, dk, state[r]);
 }
 #define TF_Q35_SLOTS(N, R) \
 extern "C" __global__ void __launch_bounds__(128) tf_q35_gdn_slots_##N(Geo geo, const __nv_bfloat16* q, \

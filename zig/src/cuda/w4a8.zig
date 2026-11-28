@@ -52,4 +52,36 @@ pub const Kernels = struct {
         inline for (.{ rows, q.n, q.k, q.npad, group }) |v| b.add(@as(c_int, @intCast(v)));
         try launch_.launch(kk.prefill, .{ .grid = .{ .x = @intCast(rows_t * ((q.n + 127) / 128)) }, .block = .{ .x = 256 }, .shared = smem }, s, &b);
     }
+
+    /// Asynchronous quantize without host-device synchronization (caller checks `flag` once at chunk end).
+    pub fn quantizeAsync(kk: Kernels, s: Stream, x: u64, codes: u64, scales: u64, sums: u64, rows: usize, k: usize, ldx: usize, flag: u64) !void {
+        const width: c_int = @intCast(k);
+        const stride: c_int = @intCast(ldx);
+        var a: launch_.Args = .{};
+        inline for (.{ x, codes, scales, sums, width, stride, flag }) |v| a.add(v);
+        try launch_.launch(kk.quantize, .{ .grid = .{ .x = @intCast(rows), .y = @intCast((k / 64 + 3) / 4) }, .block = .{ .x = 128 } }, s, &a);
+    }
+
+    /// Launch W4A8 MMA over pre-quantized `ws` (enables shared-input projections without redundant quantize or sync).
+    pub fn prefillOnly(kk: Kernels, s: Stream, q: Affine4, out: u64, rows: usize, ws: u64) !void {
+        const groups = q.k / 64;
+        const xa = ws + rows * q.k;
+        const xs = xa + rows * groups * 4;
+        const rows_t = (rows + 127) / 128;
+        const band = (12 << 20) / (128 * q.k * 2);
+        const group = @max(1, @min(rows_t, band));
+        var b: launch_.Args = .{};
+        inline for (.{ ws, xa, xs, q.w, q.s, q.b, out }) |v| b.add(v);
+        inline for (.{ rows, q.n, q.k, q.npad, group }) |v| b.add(@as(c_int, @intCast(v)));
+        try launch_.launch(kk.prefill, .{ .grid = .{ .x = @intCast(rows_t * ((q.n + 127) / 128)) }, .block = .{ .x = 256 }, .shared = smem }, s, &b);
+    }
+
+    /// Async prompt matmul: quantize + W4A8 MMA back-to-back on `s` with zero host sync.
+    pub fn promptAsync(kk: Kernels, s: Stream, x: u64, q: Affine4, out: u64, rows: usize, ws: u64, flag: u64) !void {
+        const groups = q.k / 64;
+        const xa = ws + rows * q.k;
+        const xs = xa + rows * groups * 4;
+        try kk.quantizeAsync(s, x, ws, xa, xs, rows, q.k, q.k, flag);
+        try kk.prefillOnly(s, q, out, rows, ws);
+    }
 };

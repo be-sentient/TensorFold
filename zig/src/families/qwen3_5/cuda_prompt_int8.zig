@@ -66,12 +66,23 @@ pub const State = struct {
     }
 };
 
-/// A prompt chunk's affine 4-bit projection (every prompt row) with int8 activations; false when it is exceptional.
+/// A prompt chunk's affine 4-bit projection (every prompt row) with int8 activations; async zero-sync on normal finite inputs.
 pub fn project(e: anytype, x: u64, q: cuda.qlinear.Affine4, out: u64, rows: usize) !bool {
-    // forward() prepares the full prompt workspace before any layer launches.
-    var exceptional: u32 = 0;
-    try e.int8.kernels.prompt(e.stream, x, q, out, rows, e.int8.ws, e.int8.flag.?.ptr, &exceptional);
-    return exceptional == 0;
+    try e.int8.kernels.promptAsync(e.stream, x, q, out, rows, e.int8.ws, e.int8.flag.?.ptr);
+    return true;
+}
+
+/// Shared-input prompt projections: quantizes `x` ONCE, then runs all W4A8 projections asynchronously with zero host sync.
+pub fn projectMany(e: anytype, ls: anytype, x: u64, outs: []const u64, rows: usize) !void {
+    const k = ls[0].a4.k;
+    const groups = k / 64;
+    const ws = e.int8.ws;
+    const xa = ws + rows * k;
+    const xs = xa + rows * groups * 4;
+    try e.int8.kernels.quantizeAsync(e.stream, x, ws, xa, xs, rows, k, k, e.int8.flag.?.ptr);
+    for (ls, outs) |l, out| {
+        try e.int8.kernels.prefillOnly(e.stream, l.a4, out, rows, ws);
+    }
 }
 
 /// A prompt chunk's affine 4-bit projection in int8, with the group sums a short chunk needs.
@@ -93,9 +104,14 @@ pub fn Allocation(comptime Engine: type) type {
     };
 }
 
-/// A prompt chunk starts: no projection of it has taken bf16 yet.
+/// A prompt chunk starts: no projection of it has taken bf16 yet; clear the device overflow flag once.
 pub fn chunkStart(e: anytype) void {
     e.int8.fell = 0;
+    if (@hasField(@TypeOf(e.*), "stream")) {
+        if (e.int8.flag) |f| {
+            _ = e.stream.d.api.cuMemsetD8Async(f.ptr, 0, 4, e.stream.handle);
+        }
+    }
 }
 
 /// A projection of the current prompt chunk took bf16 (a non-finite input or a group's scale overflow).

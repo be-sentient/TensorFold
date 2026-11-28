@@ -50,6 +50,7 @@ pub const Fns = struct {
     embed8: cuda.Function,
     norm: cuda.Function,
     norm_shift: cuda.Function, // a plain BF16 checkpoint's norms: HF's raw w, 1 + w in FP32
+    norm_2k: cuda.Function, // register-direct D==2048 norm (32 B SMEM, warp-shuffle group sums)
     sums: cuda.Function,
     gdn_pre: cuda.Function,
     conv_commit: cuda.Function,

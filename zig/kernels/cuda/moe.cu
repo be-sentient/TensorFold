@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "common/router_tiles.cuh"
+#include "common/router_mma.cuh"
 
 namespace {
 
@@ -128,4 +129,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_moe_router_tiles(const __nv
     if (P != nullptr) R = min(R, P[2]);
     if (static_cast<int>(blockIdx.x) * tf_router_tiles::TT >= R) return;
     tf_router_tiles::tiles(X, W, OUT, R, D, E, 1);
+}
+
+// BF16 Tensor Core router for decode / short windows: 16 rows x 32 experts per 128-thread CTA (20,736 B SMEM).
+extern "C" __global__ void __launch_bounds__(128) tf_moe_router_mma_decode(const __nv_bfloat16* __restrict__ X, int x_stride,
+                                                                           const __nv_bfloat16* __restrict__ W,
+                                                                           float* __restrict__ OUT, int R, int D, int E,
+                                                                           const int* __restrict__ P) {
+    if (P != nullptr) R = min(R, P[2]);
+    if (static_cast<int>(blockIdx.x) * 16 >= R) return;
+    tf_router_mma::logits<4, 3, 64, 1>(X, x_stride, W, OUT, R, D, E, 1);
+}
+
+// BF16 Tensor Core router for prompt chunks: 64 rows x 32 experts per 128-thread CTA (41,472 B SMEM).
+extern "C" __global__ void __launch_bounds__(128) tf_moe_router_mma_prompt(const __nv_bfloat16* __restrict__ X, int x_stride,
+                                                                           const __nv_bfloat16* __restrict__ W,
+                                                                           float* __restrict__ OUT, int R, int D, int E,
+                                                                           const int* __restrict__ P) {
+    if (P != nullptr) R = min(R, P[2]);
+    if (static_cast<int>(blockIdx.x) * 64 >= R) return;
+    tf_router_mma::logits<4, 3, 64, 4>(X, x_stride, W, OUT, R, D, E, 1);
 }

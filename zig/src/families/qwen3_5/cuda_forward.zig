@@ -90,7 +90,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
         const tail = last_layer and tail_at != null;
         const t0: usize = if (tail) tail_at.? else 0;
         const rows: usize = total - t0;
-        try e.norm(g.first + i != 0, l.input_norm, total);
+        try e.normSums(g.first + i != 0, l.input_norm, total, sums);
         if (e.learning) |k| try k.input(i, e.h, total);
         switch (l.mixer) {
             .delta => |m| {
@@ -149,7 +149,7 @@ pub fn body(e: *E.Engine, shape: anytype) !void {
                 ai += 1;
             },
         }
-        try e.norm(true, l.post_norm, total);
+        try e.normSums(true, l.post_norm, total, sums);
         if (e.learning) |k| try k.post(i, e.h, e.x, total);
         // the tail: its rows' MLP at buffer row 0, their outputs into r at their own rows
         const x0 = e.x + t0 * g.hidden * 2;
