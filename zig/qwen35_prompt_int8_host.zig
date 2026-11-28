@@ -136,12 +136,13 @@ test "prompt int8: actual dispatch keeps option, role and affine width separate 
                 Trace.reset();
                 e.int8.on = on;
                 e.int8.ws = 0x900000;
+                e.int8.capacity = 4096;
                 const p: q.engine.Proj = if (other) .{ .an = .{ .w = 10, .s = 20, .b = 30, .n = 129, .k = 256, .npad = 256, .bits = 8 } } else .{ .a4 = weight };
                 try e.projSums(p, 0x10000, 0x20000, 0x30000, rows, prompt, 0);
                 try T.expectEqual(@as(usize, 0), Trace.allocations); // projection never grows workspace mid-forward
-                const quantized = on and prompt and !other;
+                const quantized = on and prompt and rows > 16 and !other;
                 const wide_prompt = prompt and rows > 16;
-                try T.expectEqual(if (quantized) (if (rows <= 16) @as(usize, 3) else 2) else if (wide_prompt) 1 else 1 + (rows + 15) / 16, Trace.count);
+                try T.expectEqual(if (quantized) @as(usize, 2) else if (wide_prompt) 1 else 1 + (rows + 15) / 16, Trace.count);
                 if (quantized) {
                     try T.expectEqualSlices(usize, &.{ 8, 9 }, Trace.ids[0..2]);
                     try T.expectEqual([3]u32{ @intCast(rows), 1, 1 }, Trace.grids[0]);
@@ -160,19 +161,20 @@ test "prompt int8: actual dispatch keeps option, role and affine width separate 
     };
 }
 
-test "prompt int8: every prompt row takes int8, and an exceptional group is recomputed in the default precision" {
+test "prompt int8: prompt chunks past 16 rows take verified int8, and an exceptional group falls back to exact bf16" {
     var d: cuda.Driver = undefined;
     var e = engine(&d);
     e.int8.flag = .{ .d = &d, .ptr = 0x910000, .len = 4 };
-    for ([_]usize{ 1, 16, 17, 129 }) |rows| {
-        // every prompt row of an int8 request takes int8, whatever the chunk's size
+    e.int8.capacity = 4096;
+    for ([_]usize{ 17, 129 }) |rows| {
+        // prompt chunks past 16 rows take int8
         Trace.reset();
         e.int8.on = true;
         e.int8.ws = 0x900000;
         try e.projSums(.{ .a4 = weight }, 0x10000, 0x20000, 0x30000, rows, true, 0);
         try T.expectEqual(@as(usize, 8), Trace.ids[0]);
         try T.expectEqual(@as(usize, 9), Trace.ids[1]);
-        // a non-finite activation or an overflowed scale: the chunk is recomputed in the default precision
+        // a non-finite activation or an overflowed scale: the chunk is recomputed in the default bf16 precision
         Trace.reset();
         Trace.exceptional = 1;
         try e.projSums(.{ .a4 = weight }, 0x10000, 0x20000, 0x30000, rows, true, 0);
@@ -248,18 +250,29 @@ test "prompt int8: forward rejects rows beyond reserved int8 workspace before la
     try T.expectEqual(@as(usize, 0), Trace.count);
 }
 
-test "prompt int8: large GDN groups retain four separate quantized projections" {
+test "prompt int8: shared-input GDN groups quantize once and fall back cleanly to exact bf16 on exceptional input" {
     var d: cuda.Driver = undefined;
     var e = engine(&d);
     e.affine.pdl = true;
     e.int8.on = true;
     e.int8.ws = 0x900000;
+    e.int8.capacity = 4096;
     e.int8.flag = .{ .d = &d, .ptr = 0x910000, .len = 4 };
     var ls: [4]q.engine.Proj = undefined;
     for (&ls, [_]usize{ 10240, 6144, 48, 48 }) |*l, n| l.* = .{ .a4 = .{ .w = 10, .s = 20, .b = 30, .n = n, .k = 5120, .npad = std.mem.alignForward(usize, n, 128) } };
     for ([_]usize{ 2048, 4096 }) |rows| {
         Trace.reset();
         try e.projectMany(&ls, 0x10000, 0x20000, &.{ 0x30000, 0x40000, 0x50000, 0x60000 }, rows, true, 0, false, true);
-        try T.expectEqualSlices(usize, &.{ 8, 9, 8, 9, 8, 9, 8, 9 }, Trace.ids[0..Trace.count]);
+        try T.expectEqualSlices(usize, &.{ 8, 9, 9, 9, 9 }, Trace.ids[0..Trace.count]);
+
+        // Exceptional group in shared-input projectMany: ZERO W4A8 prefill launches (id=9), exact BF16 fallback + fellBack counted!
+        Trace.reset();
+        q.prompt_int8.chunkStart(&e);
+        Trace.exceptional = 1;
+        try e.projectMany(&ls, 0x10000, 0x20000, &.{ 0x30000, 0x40000, 0x50000, 0x60000 }, rows, true, 0, false, true);
+        try T.expectEqual(@as(usize, 8), Trace.ids[0]);
+        for (Trace.ids[1..Trace.count]) |id| try T.expect(id != 9);
+        try T.expectEqual(@as(u32, 1), e.int8.fell);
+        Trace.exceptional = 0;
     }
 }

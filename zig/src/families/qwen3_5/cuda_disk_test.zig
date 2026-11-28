@@ -38,6 +38,7 @@ fn testGeometry() geometry.Geometry {
     g.layers = 8;
     g.first = 0; // one engine, not a pipeline stage
     g.whole = 0;
+    g.gdn_state = .fp32;
     @memset(&g.linear, false);
     for (0..g.layers) |i| g.linear[i] = i % 4 != 3;
     return g;
@@ -135,11 +136,32 @@ test "gather and scatter give back the copy byte for byte; a copy kept with imag
     c.images = &images;
     try std.testing.expect(!disk.image.whole.?(&f.t, c));
     c.images = own;
-    // a state read back into another position or format restores nowhere
+    // a state read back into another position, KV format, or GDN state format restores nowhere
     const other: *Copy = @ptrCast(@alignCast(try disk.image.blank(&f.t, 512)));
     defer reuse.dropCopy(&f.e, other);
     other.format = .bf16;
     try std.testing.expectError(error.KeptWordsDiffer, disk.image.scatter(&f.t, other, &.{.{ .off = 0, .len = img.len }}, img));
+    other.format = .fp8;
+    other.gdn_state = .q15;
+    try std.testing.expectError(error.KeptWordsDiffer, disk.image.scatter(&f.t, other, &.{.{ .off = 0, .len = img.len }}, img));
+}
+
+test "disk facts isolate fp32, q15, and q8 GDN state formats while keeping fp32 backwards compatible" {
+    var f: Fixture = .{ .d = undefined, .e = undefined };
+    f.init(false);
+    f.e.n_taps = 0;
+    f.e.int8 = .{};
+    f.e.g.rope = .plain;
+    f.e.g.gdn_state = .fp32;
+    const fp32_facts = disk.facts(&f.t);
+    try std.testing.expectEqual(@as(u64, @backingInt(reuse.Format.bf16)), fp32_facts[0]);
+    f.e.g.gdn_state = .q15;
+    const q15_facts = disk.facts(&f.t);
+    f.e.g.gdn_state = .q8;
+    const q8_facts = disk.facts(&f.t);
+    try std.testing.expect(fp32_facts[0] != q15_facts[0]);
+    try std.testing.expect(q15_facts[0] != q8_facts[0]);
+    try std.testing.expect(fp32_facts[0] != q8_facts[0]);
 }
 
 /// Every file under `path` whose name ends in `ext`: cut to 100 bytes, or byte 40 overwritten.

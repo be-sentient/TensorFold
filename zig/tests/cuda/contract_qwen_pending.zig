@@ -16,7 +16,7 @@ const head = nv * 4 + nv * dk * 4 + nk * dk * 2; // a row's decay, write and key
 const log_row = head + (taps - 1) * (2 * nk + nv) * dk * 2; // the same with its conv tail (Geo.log_bytes)
 
 // qwen35.cuh's Geo, Seg and Path (contract_qwen_pages.zig mirrors them too); SlotStep is core's tree_slots.Step
-const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int };
+const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int, gdn_mode: c_int = 0 };
 const Seg = extern struct { rec: u64 = 0, conv: u64 = 0, kv: u64 = 0, tap: u64 = 0, log: u64 = 0, before: u64 = 0, cap: c_int = 0, len: c_int = 0, row0: c_int = 0, rows: c_int = 0, tap_rows: c_int = 0, taps: c_int = 0, delta: c_int = 0, pt: u64 = 0, ps: u64 = 0, ptok: c_int = 0, pn: c_int = 0, plog: u64 = 0 };
 const Path = extern struct { n: c_int, rows: [most]c_int };
 const Step = core.tree_slots.Step;

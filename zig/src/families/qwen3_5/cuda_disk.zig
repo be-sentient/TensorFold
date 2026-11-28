@@ -14,8 +14,8 @@ const Allocator = std.mem.Allocator;
 /// The store's view of a kept state: its words, then the host copy as cuda_reuse.zig lays it out.
 pub const image: rows.Image = .{ .parts = parts, .gather = gather, .blank = blank, .scatter = scatter, .whole = whole };
 
-const words = 16; // the position, the rotary shift and the cache format
-const Words = extern struct { at: u32, delta: i32, format: u32, pad: u32 = 0 };
+const words = 16; // the position, the rotary shift, the KV cache format, and the GDN recurrent state format (0 = fp32)
+const Words = extern struct { at: u32, delta: i32, format: u32, gdn_mode: u32 = 0 };
 
 fn target(ptr: *anyopaque) *Target {
     const t: *Target = @ptrCast(@alignCast(ptr));
@@ -37,7 +37,7 @@ pub fn partsOf(e: *const engine.Engine, at: u32, out: *std.ArrayList(rows.image.
 }
 
 fn wordsOf(c: *const Copy) Words {
-    return .{ .at = @intCast(c.at), .delta = c.delta, .format = @backingInt(c.format) };
+    return .{ .at = @intCast(c.at), .delta = c.delta, .format = @backingInt(c.format), .gdn_mode = @intFromEnum(c.gdn_state) };
 }
 
 fn gather(_: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.image.Range, out: []u8) anyerror!void {
@@ -75,7 +75,7 @@ pub fn blankCopy(e: *engine.Engine, at: u32, kept: ?*spares.Spares) !*Copy {
     errdefer e.gpa.destroy(copy);
     const images = try e.gpa.alloc(reuse.Seen, 0);
     errdefer e.gpa.free(images);
-    copy.* = .{ .host = try spares.pin(kept, e.d, n), .len = n, .at = at, .delta = 0, .format = reuse.formatOf(e), .images = images, .spares = kept };
+    copy.* = .{ .host = try spares.pin(kept, e.d, n), .len = n, .at = at, .delta = 0, .format = reuse.formatOf(e), .gdn_state = e.g.gdn_state, .images = images, .spares = kept };
     return copy;
 }
 
@@ -98,8 +98,8 @@ fn scatter(_: *anyopaque, saved: api.prompt_cache.Saved, ranges: []const rows.im
         @memcpy(c.host.bytes[off - words ..][0..len], in[o..][0..len]);
         o += len;
     }
-    // a state read back stands where it was kept, in the format it was kept in: else it restores nowhere
-    if (w.at != c.at or w.format != @backingInt(c.format)) return error.KeptWordsDiffer;
+    // a state read back stands where it was kept, in the KV and GDN state formats it was kept in: else it restores nowhere
+    if (w.at != c.at or w.format != @backingInt(c.format) or w.gdn_mode != @intFromEnum(c.gdn_state)) return error.KeptWordsDiffer;
     c.delta = w.delta;
 }
 
@@ -171,7 +171,8 @@ pub fn facts(t: *const Target) [4]u64 {
             rope.update(std.mem.asBytes(&y.table)); // the actual kernel inputs, independent of a finite probe
         },
     }
-    return .{ @backingInt(reuse.formatOf(t.e)), @intFromBool(t.e.n_taps > 0), @intFromBool(t.e.int8.on), rope.final() };
+    const format_tag: u64 = (@as(u64, @intFromEnum(t.e.g.gdn_state)) << 8) | @backingInt(reuse.formatOf(t.e));
+    return .{ format_tag, @intFromBool(t.e.n_taps > 0), @intFromBool(t.e.int8.on), rope.final() };
 }
 
 test {

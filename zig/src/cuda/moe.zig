@@ -40,6 +40,7 @@ pub const Fns = struct {
 
     /// logits[r][e] = fp32 x[r] . w[e], the gate last; `params` word 2 caps rows; BF16 Tensor Core MMA when aligned.
     pub fn route(f: Fns, s: Stream, x: u64, x_stride: usize, rows: usize, w: u64, logits: u64, dims: usize, count: usize, params: u64) !void {
+        if (rows == 0 or count == 0) return;
         if (!f.scalar_router and dims % 16 == 0 and x_stride % 8 == 0 and (x | w) % 16 == 0) {
             if (f.router_mma_decode_fn != null and f.router_mma_prompt_fn != null) {
                 var a: launch_.Args = .{};

@@ -35,7 +35,11 @@ pub fn projectMany(e: *Engine, ls: []const Proj, x: u64, xs: u64, outs: []const 
         break :blk true;
     };
     if (int8_shared) {
-        return @import("cuda_prompt_int8.zig").projectMany(e, ls, x, outs, rows);
+        const int8_prompt = @import("cuda_prompt_int8.zig");
+        if (try int8_prompt.projectMany(e, ls, x, outs, rows)) return;
+        int8_prompt.fellBack(e);
+        for (ls, outs) |l, out| try e.affine.prompt(e.stream, x, l.a4, out, rows);
+        return;
     }
     const segmented = (e.affine.split != null or e.affine.pdl) and !(prompt and rows > 16) and !(e.affine.pdl and prompt and e.int8.on) and ls.len <= A.segs_max and for (ls) |l| {
         if (l != .a4 or l.inputs() != ls[0].inputs()) break false;

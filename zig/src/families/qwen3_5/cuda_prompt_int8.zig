@@ -66,23 +66,33 @@ pub const State = struct {
     }
 };
 
-/// A prompt chunk's affine 4-bit projection (every prompt row) with int8 activations; async zero-sync on normal finite inputs.
+/// A prompt chunk's affine 4-bit projection with int8 activations; returns `false` on any
+/// non-finite input or group scale overflow so the caller falls back cleanly to exact BF16.
 pub fn project(e: anytype, x: u64, q: cuda.qlinear.Affine4, out: u64, rows: usize) !bool {
-    try e.int8.kernels.promptAsync(e.stream, x, q, out, rows, e.int8.ws, e.int8.flag.?.ptr);
-    return true;
+    const flag = e.int8.flag orelse return false;
+    if (e.int8.ws == 0 or rows > e.int8.capacity) return false;
+    var exceptional: u32 = 0;
+    try e.int8.kernels.prompt(e.stream, x, q, out, rows, e.int8.ws, flag.ptr, &exceptional);
+    return exceptional == 0;
 }
 
-/// Shared-input prompt projections: quantizes `x` ONCE, then runs all W4A8 projections asynchronously with zero host sync.
-pub fn projectMany(e: anytype, ls: anytype, x: u64, outs: []const u64, rows: usize) !void {
+/// Shared-input prompt projections: quantizes `x` ONCE with exact overflow/NaN verification;
+/// returns `false` on any exceptional group so the caller falls back cleanly to exact BF16.
+pub fn projectMany(e: anytype, ls: anytype, x: u64, outs: []const u64, rows: usize) !bool {
+    const flag = e.int8.flag orelse return false;
+    if (e.int8.ws == 0 or rows > e.int8.capacity) return false;
     const k = ls[0].a4.k;
     const groups = k / 64;
     const ws = e.int8.ws;
     const xa = ws + rows * k;
     const xs = xa + rows * groups * 4;
-    try e.int8.kernels.quantizeAsync(e.stream, x, ws, xa, xs, rows, k, k, e.int8.flag.?.ptr);
+    var exceptional: u32 = 0;
+    try e.int8.kernels.quantizeRows(e.stream, x, ws, xa, xs, rows, k, k, flag.ptr, &exceptional);
+    if (exceptional != 0) return false;
     for (ls, outs) |l, out| {
         try e.int8.kernels.prefillOnly(e.stream, l.a4, out, rows, ws);
     }
+    return true;
 }
 
 /// A prompt chunk's affine 4-bit projection in int8, with the group sums a short chunk needs.
@@ -104,14 +114,9 @@ pub fn Allocation(comptime Engine: type) type {
     };
 }
 
-/// A prompt chunk starts: no projection of it has taken bf16 yet; clear the device overflow flag once.
+/// A prompt chunk starts: no projection of it has taken bf16 yet.
 pub fn chunkStart(e: anytype) void {
     e.int8.fell = 0;
-    if (@hasField(@TypeOf(e.*), "stream")) {
-        if (e.int8.flag) |f| {
-            _ = e.stream.d.api.cuMemsetD8Async(f.ptr, 0, 4, e.stream.handle);
-        }
-    }
 }
 
 /// A projection of the current prompt chunk took bf16 (a non-finite input or a group's scale overflow).

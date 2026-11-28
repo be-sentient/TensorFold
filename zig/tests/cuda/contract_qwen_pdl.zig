@@ -21,7 +21,7 @@ const kwidth = kvh * hd;
 const repeats = 16;
 
 const Matrix = struct { codes: []u8, scales: []u16, biases: []u16, n: usize, k: usize };
-const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int };
+const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int, gdn_mode: c_int = 0 };
 const Ancestor = extern struct { bits: u64, depth: u32, chain: u32 };
 const Seg = extern struct { rec: u64 = 0, conv: u64 = 0, kv: u64, tap: u64 = 0, log: u64 = 0, before: u64 = 0, cap: c_int, len: c_int, row0: c_int, rows: c_int, tap_rows: c_int = 0, taps: c_int = 0, delta: c_int = 0, pt: u64 = 0, ps: u64 = 0, ptok: c_int = 0, pn: c_int = 0, plog: u64 = 0 };
 

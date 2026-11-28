@@ -74,8 +74,10 @@ pub const GdnState = enum(u8) { fp32 = 0, q15 = 1, q8 = 2 };
 
 pub fn gdnStateFromEnv() GdnState {
     const raw = @import("sys").environment.rawText("TF_GDN_STATE") orelse return .fp32;
-    if (std.mem.eql(u8, raw, "q15")) return .q15;
-    if (std.mem.eql(u8, raw, "q8")) return .q8;
+    if (std.ascii.eqlIgnoreCase(raw, "fp32") or raw.len == 0) return .fp32;
+    if (std.ascii.eqlIgnoreCase(raw, "q15")) return .q15;
+    if (std.ascii.eqlIgnoreCase(raw, "q8")) return .q8;
+    std.log.warn("qwen3_5: ignoring unknown TF_GDN_STATE='{s}' (expected fp32, q15, or q8); using fp32", .{raw});
     return .fp32;
 }
 

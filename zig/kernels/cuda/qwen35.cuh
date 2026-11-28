@@ -36,22 +36,22 @@ __device__ __forceinline__ void gdn_load_row(const Geo& geo, unsigned long long 
                                              int dk, float (&state)[4]) {
     const unsigned char* base = reinterpret_cast<const unsigned char*>(rec_base) + (size_t)layer * geo.rec_bytes();
     const size_t row_idx = (size_t)hv * DK + dv;
-    if (geo.gdn_mode == 0) {
-        const float4 v = *reinterpret_cast<const float4*>(base + (row_idx * DK + 4 * dk) * sizeof(float));
-        state[0] = v.x; state[1] = v.y; state[2] = v.z; state[3] = v.w;
-    } else if (geo.gdn_mode == 1) {
+    if (geo.gdn_mode == 1) {
         const int2 qv = *reinterpret_cast<const int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t));
         const int16_t* q = reinterpret_cast<const int16_t*>(&qv);
         const float sc = reinterpret_cast<const float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx];
         state[0] = (float)q[0] * sc; state[1] = (float)q[1] * sc;
         state[2] = (float)q[2] * sc; state[3] = (float)q[3] * sc;
-    } else {
+    } else if (geo.gdn_mode == 2) {
         const uint32_t qv = *reinterpret_cast<const uint32_t*>(base + row_idx * DK + 4 * dk);
         const float sc = reinterpret_cast<const float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)];
         state[0] = (float)(int8_t)(qv & 0xFFu) * sc;
         state[1] = (float)(int8_t)((qv >> 8) & 0xFFu) * sc;
         state[2] = (float)(int8_t)((qv >> 16) & 0xFFu) * sc;
         state[3] = (float)(int8_t)((qv >> 24) & 0xFFu) * sc;
+    } else {
+        const float4 v = *reinterpret_cast<const float4*>(base + (row_idx * DK + 4 * dk) * sizeof(float));
+        state[0] = v.x; state[1] = v.y; state[2] = v.z; state[3] = v.w;
     }
 }
 
@@ -60,34 +60,49 @@ __device__ __forceinline__ void gdn_store_row(const Geo& geo, unsigned long long
                                               int dk, const float (&state)[4]) {
     unsigned char* base = reinterpret_cast<unsigned char*>(rec_base) + (size_t)layer * geo.rec_bytes();
     const size_t row_idx = (size_t)hv * DK + dv;
-    if (geo.gdn_mode == 0) {
+    if (geo.gdn_mode == 1) {
+        const bool lane_bad = !isfinite(state[0]) || !isfinite(state[1]) || !isfinite(state[2]) || !isfinite(state[3]);
+        if (__any_sync(0xffffffffu, lane_bad)) {
+            int16_t q[4] = {1, 1, 1, 1};
+            *reinterpret_cast<int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t)) = *reinterpret_cast<const int2*>(q);
+            if (dk == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx] = __int_as_float(0x7fc00000);
+        } else {
+            float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float sc = amax * (1.0f / 32767.0f);
+            const float inv = amax > 1e-30f ? (32767.0f / amax) : 0.0f;
+            int16_t q[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) q[i] = (int16_t)__float2int_rn(fminf(fmaxf(state[i] * inv, -32767.0f), 32767.0f));
+            *reinterpret_cast<int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t)) = *reinterpret_cast<const int2*>(q);
+            if (dk == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx] = sc;
+        }
+    } else if (geo.gdn_mode == 2) {
+        const bool lane_bad = !isfinite(state[0]) || !isfinite(state[1]) || !isfinite(state[2]) || !isfinite(state[3]);
+        const unsigned bad_mask = __ballot_sync(0xffffffffu, lane_bad);
+        const bool blk_bad = ((bad_mask >> ((dk >> 3) * 8)) & 0xFFu) != 0u;
+        if (blk_bad) {
+            *reinterpret_cast<uint32_t*>(base + row_idx * DK + 4 * dk) = 0x01010101u;
+            if ((dk & 7) == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)] = __int_as_float(0x7fc00000);
+        } else {
+            float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+            uint32_t packed = 0u;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                int qi = __float2int_rn(fminf(fmaxf(state[i] * inv, -127.0f), 127.0f));
+                packed |= (uint32_t)(uint8_t)(int8_t)qi << (8 * i);
+            }
+            *reinterpret_cast<uint32_t*>(base + row_idx * DK + 4 * dk) = packed;
+            if ((dk & 7) == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)] = sc;
+        }
+    } else {
         *reinterpret_cast<float4*>(base + (row_idx * DK + 4 * dk) * sizeof(float)) =
             make_float4(state[0], state[1], state[2], state[3]);
-    } else if (geo.gdn_mode == 1) {
-        float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float sc = amax * (1.0f / 32767.0f);
-        const float inv = amax > 1e-30f ? (32767.0f / amax) : 0.0f;
-        int16_t q[4];
-#pragma unroll
-        for (int i = 0; i < 4; ++i) q[i] = (int16_t)__float2int_rn(fminf(fmaxf(state[i] * inv, -32767.0f), 32767.0f));
-        *reinterpret_cast<int2*>(base + (row_idx * DK + 4 * dk) * sizeof(int16_t)) = *reinterpret_cast<const int2*>(q);
-        if (dk == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK * sizeof(int16_t))[row_idx] = sc;
-    } else {
-        float amax = fmaxf(fmaxf(fabsf(state[0]), fabsf(state[1])), fmaxf(fabsf(state[2]), fabsf(state[3])));
-#pragma unroll
-        for (int o = 4; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const float sc = amax * (1.0f / 127.0f);
-        const float inv = amax > 1e-30f ? (127.0f / amax) : 0.0f;
-        uint32_t packed = 0u;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            int qi = __float2int_rn(fminf(fmaxf(state[i] * inv, -127.0f), 127.0f));
-            packed |= (uint32_t)(uint8_t)(int8_t)qi << (8 * i);
-        }
-        *reinterpret_cast<uint32_t*>(base + row_idx * DK + 4 * dk) = packed;
-        if ((dk & 7) == 0) reinterpret_cast<float*>(base + (size_t)geo.nv * DK * DK)[row_idx * 4 + (dk >> 3)] = sc;
     }
 }
 

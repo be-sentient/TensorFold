@@ -173,44 +173,71 @@ __device__ __forceinline__ void chain_kernel_mode(
         for (int j = 0; j < 16; ++j)
             *reinterpret_cast<float4*>(s1 + 8 * j + 4 * half) = make_float4(s[4 * j], s[4 * j + 1], s[4 * j + 2], s[4 * j + 3]);
     } else if (gdn_mode == 1) {
+        bool bad = false;
         float amax = 0.0f;
 #pragma unroll
-        for (int i = 0; i < 64; ++i) amax = fmaxf(amax, fabsf(s[i]));
-        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-        const float sc = amax * (1.0f / 32767.0f);
-        const float inv = amax > 1e-30f ? (32767.0f / amax) : 0.0f;
-        int16_t* q1 = reinterpret_cast<int16_t*>(lbase) + row_idx * DK;
-#pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            int16_t q[4];
-#pragma unroll
-            for (int c = 0; c < 4; ++c) q[c] = (int16_t)__float2int_rn(fminf(fmaxf(s[4 * j + c] * inv, -32767.0f), 32767.0f));
-            *reinterpret_cast<int2*>(q1 + 8 * j + 4 * half) = *reinterpret_cast<const int2*>(q);
+        for (int i = 0; i < 64; ++i) {
+            bad = bad || !isfinite(s[i]);
+            amax = fmaxf(amax, fabsf(s[i]));
         }
-        if (half == 0) reinterpret_cast<float*>(lbase + static_cast<size_t>(hv) * DV * DK * sizeof(int16_t))[row_idx] = sc;
+        const int row_bad = static_cast<int>(bad) | __shfl_xor_sync(0xffffffffu, static_cast<int>(bad), 1);
+        int16_t* q1 = reinterpret_cast<int16_t*>(lbase) + row_idx * DK;
+        if (row_bad != 0) {
+            const int16_t q[4] = {1, 1, 1, 1};
+#pragma unroll
+            for (int j = 0; j < 16; ++j)
+                *reinterpret_cast<int2*>(q1 + 8 * j + 4 * half) = *reinterpret_cast<const int2*>(q);
+            if (half == 0) reinterpret_cast<float*>(lbase + static_cast<size_t>(hv) * DV * DK * sizeof(int16_t))[row_idx] = __int_as_float(0x7fc00000);
+        } else {
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            const float sc = amax * (1.0f / 32767.0f);
+            const float inv = amax > 1e-30f ? (32767.0f / amax) : 0.0f;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                int16_t q[4];
+#pragma unroll
+                for (int c = 0; c < 4; ++c) q[c] = (int16_t)__float2int_rn(fminf(fmaxf(s[4 * j + c] * inv, -32767.0f), 32767.0f));
+                *reinterpret_cast<int2*>(q1 + 8 * j + 4 * half) = *reinterpret_cast<const int2*>(q);
+            }
+            if (half == 0) reinterpret_cast<float*>(lbase + static_cast<size_t>(hv) * DV * DK * sizeof(int16_t))[row_idx] = sc;
+        }
     } else {
         unsigned char* q1 = lbase + row_idx * DK;
         float* sc_base = reinterpret_cast<float*>(lbase + static_cast<size_t>(hv) * DV * DK) + row_idx * 4;
 #pragma unroll
         for (int b = 0; b < 4; ++b) {
+            bool bad = false;
             float amax = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 16; ++i) amax = fmaxf(amax, fabsf(s[b * 16 + i]));
-            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
-            const float sc = amax * (1.0f / 127.0f);
-            const float inv = amax > 1e-30f ? (127.0f / amax) : 0.0f;
-#pragma unroll
-            for (int jj = 0; jj < 4; ++jj) {
-                const int j = b * 4 + jj;
-                uint32_t packed = 0u;
-#pragma unroll
-                for (int c = 0; c < 4; ++c) {
-                    int qi = __float2int_rn(fminf(fmaxf(s[4 * j + c] * inv, -127.0f), 127.0f));
-                    packed |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (8 * c);
-                }
-                *reinterpret_cast<uint32_t*>(q1 + 8 * j + 4 * half) = packed;
+            for (int i = 0; i < 16; ++i) {
+                bad = bad || !isfinite(s[b * 16 + i]);
+                amax = fmaxf(amax, fabsf(s[b * 16 + i]));
             }
-            if (half == 0) sc_base[b] = sc;
+            const int blk_bad = static_cast<int>(bad) | __shfl_xor_sync(0xffffffffu, static_cast<int>(bad), 1);
+            if (blk_bad != 0) {
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int j = b * 4 + jj;
+                    *reinterpret_cast<uint32_t*>(q1 + 8 * j + 4 * half) = 0x01010101u;
+                }
+                if (half == 0) sc_base[b] = __int_as_float(0x7fc00000);
+            } else {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+                const float sc = amax * (1.0f / 127.0f);
+                const float inv = amax > 1e-30f ? (127.0f / amax) : 0.0f;
+#pragma unroll
+                for (int jj = 0; jj < 4; ++jj) {
+                    const int j = b * 4 + jj;
+                    uint32_t packed = 0u;
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        int qi = __float2int_rn(fminf(fmaxf(s[4 * j + c] * inv, -127.0f), 127.0f));
+                        packed |= static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(qi))) << (8 * c);
+                    }
+                    *reinterpret_cast<uint32_t*>(q1 + 8 * j + 4 * half) = packed;
+                }
+                if (half == 0) sc_base[b] = sc;
+            }
         }
     }
 }

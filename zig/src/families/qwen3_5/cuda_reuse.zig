@@ -32,6 +32,7 @@ pub const Copy = struct {
     at: usize,
     delta: i32,
     format: Format,
+    gdn_state: geometry.GdnState = .fp32,
     images: []Seen,
     reading: bool = false, // a restore's queued copies may still read `host`: a drop keeps it until they are done
     spares: ?*spares.Spares = null, // where `host` goes once drained (null: freed)
@@ -228,6 +229,7 @@ pub fn saveCache(e: *Engine, cache: *Cache, at: usize, seen: []const Seen, devic
         .at = at,
         .delta = cache.delta,
         .format = l.format,
+        .gdn_state = e.g.gdn_state,
         .images = images,
         .spares = if (dev == null) kept else null,
     };
@@ -269,7 +271,7 @@ fn drainThenFree(e: *Engine, copy: *Copy) void {
 
 /// Whether `cache` can take the kept state: the same cache format and bytes, a position inside it, the same images.
 pub fn restorable(e: *const Engine, cache: *const Cache, copy: *const Copy, seen: []const Seen) bool {
-    if (copy.format != formatOf(e) or copy.at >= cache.cap) return false;
+    if (copy.format != formatOf(e) or copy.gdn_state != e.g.gdn_state or copy.at >= cache.cap) return false;
     const l: Layout = .{ .g = e.g, .format = copy.format, .cap = cache.cap, .at = copy.at };
     return copy.len == l.total() and copy.room() >= copy.len and sameImages(copy.images, seen, copy.at);
 }
@@ -277,7 +279,7 @@ pub fn restorable(e: *const Engine, cache: *const Cache, copy: *const Copy, seen
 /// Make `cache` the kept state's: its next prompt chunk starts at the copy's position; refused before any copy.
 pub fn restoreCache(e: *Engine, cache: *Cache, saved: *anyopaque, seen: []const Seen) !void {
     const copy: *Copy = @ptrCast(@alignCast(saved));
-    if (copy.format != formatOf(e)) return error.KeptCacheFormat;
+    if (copy.format != formatOf(e) or copy.gdn_state != e.g.gdn_state) return error.KeptCacheFormat;
     if (!restorable(e, cache, copy, seen)) return error.BadReuse;
     const l: Layout = .{ .g = e.g, .format = copy.format, .cap = cache.cap, .at = copy.at };
     // the copies read the kept state until the stream drains: a restore that fails before then leaves it marked
@@ -351,6 +353,7 @@ fn testGeometry(layers: usize, attention_every: usize, kv_heads: usize) Geometry
     g.layers = layers;
     g.first = 0; // one engine, not a pipeline stage
     g.whole = 0;
+    g.gdn_state = .fp32;
     @memset(&g.linear, false);
     for (0..layers) |i| g.linear[i] = i % attention_every != attention_every - 1;
     return g;
@@ -439,6 +442,9 @@ test "a restore refuses another cache format, another length, a position past th
     copy.format = .fp8; // a state kept from fp8 rows never lands in bf16 ones, nor the other way
     try std.testing.expect(!restorable(&e, &cache, &copy, &same));
     copy.format = .bf16;
+    copy.gdn_state = .q15; // a state kept from q15 GDN never lands in fp32 GDN, nor the other way
+    try std.testing.expect(!restorable(&e, &cache, &copy, &same));
+    copy.gdn_state = .fp32;
     copy.len -= 1;
     try std.testing.expect(!restorable(&e, &cache, &copy, &same));
     copy.len += 1;

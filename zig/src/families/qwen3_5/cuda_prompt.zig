@@ -103,6 +103,7 @@ pub fn runFrom(e: *E.Engine, layer: usize, from: usize, end: usize) !void {
 
 /// Linear layer `layer`'s delta rule: e.q, e.k, e.v, e.g_, e.beta into e.y, the stream's recurrence updated in place.
 pub fn delta(e: *E.Engine, layer: usize, rows: usize) !void {
+    if (rows == 0) return;
     const g = e.g;
     const sg = std.mem.bytesToValue(Seg, e.staged.bytes[E.Engine.segs_at..][0..@sizeOf(Seg)]);
     const state = sg.rec + layer * g.recBytes();

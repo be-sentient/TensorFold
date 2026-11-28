@@ -81,7 +81,10 @@ pub fn kindOf(comptime T: type) ?Kind {
     if (T == f32) return .f32;
     if (T == bool) return .boolean;
     const info = @typeInfo(T);
-    if (info == .@"struct" and info.@"struct".layout == .@"extern") return .geo;
+    if (info == .@"struct" and info.@"struct".layout == .@"extern") {
+        if (@sizeOf(T) != 28) @compileError("q35 Geo struct must match 28-byte qwen35.cuh::Geo ABI (missing gdn_mode?)");
+        return .geo;
+    }
     return null;
 }
 

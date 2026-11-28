@@ -440,7 +440,7 @@ pub const Engine = struct {
 
     pub fn normSums(e: *Engine, residual: bool, w: u64, rows: usize, sums: u64) !void {
         if (@import("cuda_launch_trace.zig").active) |t| return t.note(.norm);
-        const f = if (e.g.bf16) e.fns.norm_shift else if (e.g.hidden == 2048) e.fns.norm_2k else e.fns.norm;
+        const f = if (e.g.bf16) e.fns.norm_shift else if (e.g.hidden == 2048 and w % 16 == 0) e.fns.norm_2k else e.fns.norm;
         try e.runPdl(f, .{ rows, 1, 1 }, .{ 256, 1, 1 }, .{ e.h, if (residual) e.r else @as(u64, 0), w, e.x, e.g.eps, @as(c_int, @intCast(e.g.hidden)), e.tables.ptr + params_at, sums });
     }
 

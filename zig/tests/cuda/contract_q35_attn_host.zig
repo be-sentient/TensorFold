@@ -3,7 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const adapter = @import("contract_q35_attn.zig");
 const T = std.testing;
-const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int };
+const Geo = extern struct { hid: c_int, nk: c_int, nv: c_int, qh: c_int, kvh: c_int, nl: c_int, gdn_mode: c_int = 0 };
 const Call = struct {
     id: usize,
     grid: [3]u32,
