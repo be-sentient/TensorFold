@@ -254,3 +254,29 @@ test "CUDA TFQ3: reserve rolls all slots back at each allocation failure" {
         try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
     }
 }
+
+test "CUDA TFQ3: zero yr reserve skips yr allocation and densePlan checks shape and alignment" {
+    var d = Fake.driver();
+    var k: tf.Kernels = undefined;
+    k.d = &d;
+    k.xrot = null;
+    k.yr = null;
+    k.act_rot = null;
+    k.xrot_elems = 0;
+    k.yr_elems = 0;
+    k.act_rot_elems = 0;
+    try k.reserve(512 * 512, 0, 0);
+    defer if (k.xrot) |*b| b.free();
+    try t.expectEqual(@as(usize, 1), Fake.next);
+    try t.expect(k.yr == null);
+    try t.expectEqual(@as(usize, 0), k.yr_elems);
+    try t.expectEqual(@as(usize, 512 * 512), k.xrot_elems);
+    const plan = try k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 512, .k = 512, .bits = 4 });
+    try t.expect(!plan.split);
+    try t.expectEqual(@as(usize, 512), plan.cap);
+    try t.expectError(error.Tfq3Shape, k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 0, .k = 512, .bits = 4 }));
+    try t.expectError(error.Tfq3Shape, k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 512, .k = 0, .bits = 4 }));
+    try t.expect(!tf.Kernels.splits(128, 1088));
+    try t.expect(!tf.Kernels.splits(192, 1024));
+    try t.expect(tf.Kernels.splits(128, 1024));
+}

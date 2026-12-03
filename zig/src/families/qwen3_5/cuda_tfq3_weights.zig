@@ -11,6 +11,41 @@ const Proj = engine.Proj;
 const aligned = engine.aligned;
 const bf16Of = core.bf16_round.bits;
 
+/// Max output width of any TFQ3 projection in `g` that takes split-K=8 (`cuda.tfq3.Kernels.densePlan`).
+pub fn yrCols(g: geometry.Geometry) usize {
+    const splits = cuda.tfq3.Kernels.splits;
+    var cols: usize = 0;
+    if (splits(g.vocab, g.hidden)) cols = @max(cols, g.vocab);
+    // DFlash2's 248,320-vocab draft head slices a 384-row tail view (cuda_draft_frame.zig).
+    if (g.vocab == 248320 and splits(384, g.hidden)) cols = @max(cols, 384);
+    if (g.layers == 0) return cols;
+    if (g.deltas() > 0) {
+        for ([_][2]usize{
+            .{ g.convWidth(), g.hidden },
+            .{ g.valueWidth(), g.hidden },
+            .{ g.hidden, g.valueWidth() },
+        }) |s| if (splits(s[0], s[1])) {
+            cols = @max(cols, s[0]);
+        };
+    }
+    if (g.attentions() > 0) {
+        for ([_][2]usize{
+            .{ 2 * g.attnWidth(), g.hidden },
+            .{ g.kv_heads * geometry.head_dim, g.hidden },
+            .{ g.hidden, g.attnWidth() },
+        }) |s| if (splits(s[0], s[1])) {
+            cols = @max(cols, s[0]);
+        };
+    }
+    for ([_][2]usize{
+        .{ g.intermediate, g.hidden },
+        .{ g.hidden, g.intermediate },
+    }) |s| if (splits(s[0], s[1])) {
+        cols = @max(cols, s[0]);
+    };
+    return cols;
+}
+
 /// TFQ3 dense kernels, uploaded `.tffpw` shard buffers, and BF16 row kernels for residuals.
 pub const Kit = struct {
     kernels: cuda.tfq3.Kernels,
@@ -23,7 +58,8 @@ pub const Kit = struct {
         k.kernels = try cuda.tfq3.Kernels.load(d);
         errdefer k.kernels.unload();
         const max_k = @max(g.hidden, @max(g.intermediate, @max(g.convWidth(), @max(g.attnWidth(), g.valueWidth()))));
-        try k.kernels.reserve(512 * max_k, 64 * 34816 * 8, 0);
+        const K = cuda.tfq3.Kernels;
+        try k.kernels.reserve(512 * max_k, K.split_rows * yrCols(g) * K.split_k, 0);
         k.b16 = try b16.Kernels.load(d);
         errdefer k.b16.unload();
         k.store = try cuda.tfq3.TfpnStore.loadDir(gpa, io, d, dir, "");
@@ -281,4 +317,90 @@ pub fn load(e: *Engine, ck: *core.Checkpoint) !void {
     var s: Sink = .{ .e = e, .measure = false };
     try all(&s, ck);
     try e.stream.synchronize();
+}
+
+fn hybridGeometry(hidden: usize, intermediate: usize, layers: usize, vocab: usize, k_heads: usize, v_heads: usize, q_heads: usize, kv_heads: usize) geometry.Geometry {
+    var linear: [geometry.max_layers]bool = @splat(true);
+    for (0..layers) |i| linear[i] = (i % 4) != 3;
+    return .{
+        .hidden = hidden,
+        .intermediate = intermediate,
+        .layers = layers,
+        .vocab = vocab,
+        .k_heads = k_heads,
+        .v_heads = v_heads,
+        .q_heads = q_heads,
+        .kv_heads = kv_heads,
+        .eps = 1e-6,
+        .tied = false,
+        .context = 262144,
+        .linear = linear,
+        .tfq3 = true,
+    };
+}
+
+fn expectPlan(k: *const cuda.tfq3.Kernels, n: usize, in_k: usize) !void {
+    const K = cuda.tfq3.Kernels;
+    const w: cuda.tfq3.DenseWeight = .{ .words = 0, .scales = 0, .tables = 0, .n = @intCast(n), .k = @intCast(in_k), .bits = 4 };
+    const plan = try k.densePlan(w);
+    const want_split = K.splits(n, in_k);
+    try std.testing.expectEqual(want_split, plan.split);
+    try std.testing.expectEqual(if (want_split) K.split_rows else @as(usize, 512), plan.cap);
+}
+
+fn expectDensePlansFit(g: geometry.Geometry) !void {
+    const K = cuda.tfq3.Kernels;
+    const cols = yrCols(g);
+    const max_k = @max(g.hidden, @max(g.intermediate, @max(g.convWidth(), @max(g.attnWidth(), g.valueWidth()))));
+    const yr_elems = K.split_rows * cols * K.split_k;
+    var k: K = undefined;
+    k.xrot_elems = 512 * max_k;
+    k.yr_elems = yr_elems;
+    k.yr = if (yr_elems > 0) .{ .d = undefined, .ptr = 1, .len = yr_elems * 4 } else null;
+    try expectPlan(&k, g.vocab, g.hidden);
+    if (g.vocab == 248320) try expectPlan(&k, 384, g.hidden);
+    if (g.layers == 0) return;
+    if (g.deltas() > 0) {
+        try expectPlan(&k, g.convWidth(), g.hidden);
+        try expectPlan(&k, g.valueWidth(), g.hidden);
+        try expectPlan(&k, g.hidden, g.valueWidth());
+    }
+    if (g.attentions() > 0) {
+        try expectPlan(&k, 2 * g.attnWidth(), g.hidden);
+        try expectPlan(&k, g.kv_heads * geometry.head_dim, g.hidden);
+        try expectPlan(&k, g.hidden, g.attnWidth());
+    }
+    try expectPlan(&k, g.intermediate, g.hidden);
+    try expectPlan(&k, g.hidden, g.intermediate);
+}
+
+test "CUDA TFQ3 host: Qwen3.5 dense split-K scratch right-sizes from geometry" {
+    const K = cuda.tfq3.Kernels;
+    var delta_only = hybridGeometry(2048, 4096, 4, 248320, 16, 16, 24, 4);
+    delta_only.linear = @splat(true);
+    var attn_only = hybridGeometry(2048, 4096, 4, 248320, 16, 48, 8, 2);
+    attn_only.linear = @splat(false);
+    const cases = [_]struct { g: geometry.Geometry, want: usize }{
+        .{ .g = hybridGeometry(1024, 3584, 24, 248320, 16, 16, 8, 2), .want = 6144 }, // 0.8B
+        .{ .g = hybridGeometry(2048, 6144, 24, 248320, 16, 16, 8, 2), .want = 6144 }, // 2B
+        .{ .g = hybridGeometry(2560, 9216, 32, 248320, 16, 32, 16, 4), .want = 2560 }, // 4B
+        .{ .g = hybridGeometry(4096, 12288, 32, 248320, 16, 32, 16, 4), .want = 12288 }, // 9B
+        .{ .g = hybridGeometry(5120, 17408, 64, 248320, 16, 48, 24, 4), .want = 17408 }, // 27B
+        .{ .g = hybridGeometry(1024, 3584, 4, 32768, 16, 16, 8, 2), .want = 32768 }, // small vocab splits lm_head
+        .{ .g = hybridGeometry(512, 512, 4, 248320, 2, 4, 2, 1), .want = 0 }, // no projection takes split-K=8
+        .{ .g = hybridGeometry(2048, 6144, 0, 248320, 16, 16, 8, 2), .want = 384 }, // 0 layers: DFlash tail only
+        .{ .g = hybridGeometry(2560, 9216, 0, 248320, 16, 32, 16, 4), .want = 0 }, // 0 layers, k=2560: no split
+        .{ .g = hybridGeometry(1024, 3584, 0, 32768, 16, 16, 8, 2), .want = 32768 }, // 0 layers, small vocab
+        .{ .g = delta_only, .want = 6144 }, // delta-only ignores 2 * attnWidth (12288)
+        .{ .g = attn_only, .want = 4096 }, // attention-only ignores convWidth (10240)
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.want, yrCols(c.g));
+        try expectDensePlansFit(c.g);
+    }
+    const old_bytes: usize = K.split_rows * K.max_split_n * K.split_k * 4;
+    const q4b_bytes: usize = K.split_rows * yrCols(cases[2].g) * K.split_k * 4;
+    try std.testing.expectEqual(@as(usize, 68 << 20), old_bytes);
+    try std.testing.expectEqual(@as(usize, 5 << 20), q4b_bytes);
+    try std.testing.expectEqual(@as(usize, 63 << 20), old_bytes - q4b_bytes);
 }

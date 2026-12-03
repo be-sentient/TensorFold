@@ -157,12 +157,22 @@ pub const Kernels = struct {
         };
     }
 
+    pub const max_split_n: usize = 34816;
+    pub const split_rows: usize = 64;
+    pub const split_k: usize = 8;
+
+    /// Whether dense projection `[n, k]` takes the split-K=8 path when `yr` is reserved.
+    pub fn splits(n: usize, k: usize) bool {
+        const n_bc = k >> 7;
+        return n > 0 and n <= max_split_n and (n & 127) == 0 and (k & 127) == 0 and n_bc >= split_k and n_bc % split_k == 0;
+    }
+
     /// A weight's reduction order is independent of decode window and prompt chunk width.
     pub fn densePlan(k: *const Kernels, w: DenseWeight) !struct { split: bool, cap: usize } {
-        const n_bc = w.k >> 7;
-        const split = k.yr != null and w.n <= 34816 and n_bc >= 8 and n_bc % 8 == 0;
-        const yr_rows = if (k.yr != null) k.yr_elems / (@as(usize, w.n) * 8) else 0;
-        const cap = @min(if (split) @min(yr_rows, @as(usize, 64)) else @as(usize, 512), k.xrot_elems / w.k);
+        if (w.n == 0 or w.k == 0) return error.Tfq3Shape;
+        const split = k.yr != null and splits(w.n, w.k);
+        const yr_rows = if (split) k.yr_elems / (@as(usize, w.n) * split_k) else 0;
+        const cap = @min(if (split) @min(yr_rows, split_rows) else @as(usize, 512), k.xrot_elems / w.k);
         if (cap == 0) return error.Tfq3ScratchNotReserved;
         return .{ .split = split, .cap = cap };
     }

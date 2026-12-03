@@ -149,3 +149,7 @@ test "CUDA TFQ3 host: top-5 shared geometry selects 1280 and top-10 keeps 640" {
     try t.expectEqual(@as(usize, 640), ten.width);
     try t.expectEqualDeep([3][2]usize{ .{ 640, 2560 }, .{ 640, 2560 }, .{ 2560, 640 } }, ten.projections);
 }
+
+test {
+    _ = @import("qwen35").tfq3_weights;
+}
