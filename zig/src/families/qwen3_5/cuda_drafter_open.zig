@@ -5,6 +5,8 @@ const native = @import("cuda_native.zig");
 const Draft = @import("cuda_draft.zig").Draft;
 const Mtp = @import("cuda_mtp.zig").Mtp;
 const mtp_weights = @import("cuda_mtp_weights.zig");
+const mtp_absorb = @import("cuda_mtp_absorb.zig");
+const prompt_int8 = @import("cuda_prompt_int8.zig");
 const draft_config = @import("cuda_draft_config.zig");
 const cost_adapter = native.cost_adapter;
 const Lanes = native.Lanes;
@@ -61,6 +63,15 @@ fn openDFlash(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8
     const l: *Lanes = @ptrCast(@alignCast(p));
     if (l.e.g.exl3 and l.e.g.moe()) return error.Exl3DrafterUnsupported; // a dense checkpoint drafts as an MLX one
     if (l.caches.count() != 0 or l.pool.items.len != 0) return error.TapsAfterStreams;
+    // DSpine's table build prompts an `.a4` target head during Draft.init, so enable W4A8 before init.
+    const int8_enabled = if (l.prompt_int8 and l.e.g.heads and l.e.head == .a4) blk: {
+        const dc = try draft_config.Config.read(gpa, io, dir, l.e.g);
+        break :blk if (prompt_int8.hasAffine4DSpine(l.e.g.heads, l.e.head, dc.kind, dc.rank))
+            try prompt_int8.enableForConsumer(l.e, dc.rank)
+        else
+            false;
+    } else false;
+    errdefer if (int8_enabled) l.e.int8.deinit();
     const d = try Draft.init(gpa, io, l.e, dir);
     errdefer d.deinit();
     try l.e.setTaps(d.taps());
@@ -80,6 +91,12 @@ fn openMtp(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, b
     const calibration_cache_bytes = try native.cacheBytesWithTaps(l.e, l.e.window_rows, l.page_test, 1);
     const d = try Mtp.initConfigured(gpa, io, l.e, dir, l.capacity, l.mtp_drafts, calibration_cache_bytes, l.room);
     errdefer d.deinit();
+    // Attached `.a4` MTP weights prompt-absorb through `e.int8` even when the target has no `.a4` layers.
+    const int8_enabled = if (l.prompt_int8 and prompt_int8.hasAffine4Mtp(d.w))
+        try prompt_int8.enableForConsumer(l.e, @min(l.capacity, mtp_absorb.prompt_kv_tile))
+    else
+        false;
+    errdefer if (int8_enabled) l.e.int8.deinit();
     try l.e.setTaps(d.taps());
     cost_adapter.identify(l, dir, .mtp);
     try l.timeWindows(d, null);

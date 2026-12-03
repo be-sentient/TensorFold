@@ -4,6 +4,7 @@ const api = @import("engine_api");
 
 /// Sets what `o` asks of `F` in `opts`; false with `problem` set when F cannot take a flag given (--precision).
 pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8) bool {
+    if (@hasField(F.Options, "serving_drafts")) opts.serving_drafts = o.drafts;
     if (@hasField(F.Options, "mtp_drafts")) opts.mtp_drafts = o.mtp_drafts;
     if (@hasField(F.Options, "mtp_confidence")) opts.mtp_confidence = o.mtp_confidence;
     if (@hasField(F.Options, "mtp_drafts") and o.mtp_drafts == 0) opts.drafts = false;
@@ -82,16 +83,26 @@ test "native family options forward lane counts and fixedness only when declared
     try std.testing.expect(fixed.lanes_fixed);
 }
 
-test "native family options forward one_stream and recall without declaring lanes" {
+test "native family options forward one_stream, recall, and serving_drafts without declaring lanes" {
     const F = struct {
-        pub const Options = struct { one_stream: bool = false, recall: bool = false };
+        pub const Options = struct { drafts: bool = true, mtp_drafts: ?u32 = null, one_stream: bool = false, recall: bool = false, serving_drafts: ?bool = null };
     };
     var why: []const u8 = "";
     var opts: F.Options = .{};
     try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 1, .recall = true }, &opts, &why));
     try std.testing.expect(opts.one_stream and opts.recall);
+    try std.testing.expectEqual(@as(?bool, true), opts.serving_drafts);
     try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 8, .recall = false }, &opts, &why));
     try std.testing.expect(!opts.one_stream and !opts.recall);
+    // `--mtp-drafts 0` masks family `opts.drafts`, while `serving_drafts` preserves `--no-drafts` vs default drafts.
+    opts = .{ .drafts = false };
+    try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 1, .drafts = false, .mtp_drafts = 0 }, &opts, &why));
+    try std.testing.expect(!opts.drafts);
+    try std.testing.expectEqual(@as(?bool, false), opts.serving_drafts);
+    opts = .{ .drafts = true };
+    try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 1, .drafts = true, .mtp_drafts = 0 }, &opts, &why));
+    try std.testing.expect(!opts.drafts);
+    try std.testing.expectEqual(@as(?bool, true), opts.serving_drafts);
 }
 
 test "prompt precision: family options receive both explicit int8 and default bf16" {

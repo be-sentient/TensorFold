@@ -9,9 +9,8 @@ const scratch = @import("cuda_scratch.zig");
 /// Verify scratch rows: 128 parallel, 64 one-stream with drafts/recall, 4 plain one-stream without recall.
 pub fn verifyRows(o: anytype) usize {
     if (!o.one_stream) return E.most_verify;
-    // `--mtp-drafts 0` clears `opts.drafts` in cuda_options.zig without turning off server-side copy/DFlash2 drafts.
-    const may_draft = o.drafts or o.recall or o.mtp_drafts == 0;
-    return if (may_draft) E.most_window else scratch.min_verify;
+    const allow_drafts = o.serving_drafts orelse (o.drafts or o.mtp_drafts == 0);
+    return if (allow_drafts or o.recall) E.most_window else scratch.min_verify;
 }
 
 pub fn contextCeiling(a: std.mem.Allocator, io: std.Io, dir: []const u8, flag: ?f64) !i64 {
@@ -67,6 +66,9 @@ test "verify rows policy: plain single stream uses 4, drafted or recalled single
         .{ .o = .{ .context = 4096, .drafts = true, .one_stream = true }, .want = 64 },
         .{ .o = .{ .context = 4096, .drafts = true, .drafter = "/dflash2", .one_stream = true }, .want = 64 },
         .{ .o = .{ .context = 4096, .drafts = false, .mtp_drafts = 0, .one_stream = true }, .want = 64 },
+        .{ .o = .{ .context = 4096, .drafts = false, .mtp_drafts = 0, .one_stream = true, .serving_drafts = false }, .want = 4 },
+        .{ .o = .{ .context = 4096, .drafts = false, .mtp_drafts = 0, .one_stream = true, .serving_drafts = true }, .want = 64 },
+        .{ .o = .{ .context = 4096, .drafts = false, .mtp_drafts = 0, .one_stream = true, .serving_drafts = false, .recall = true }, .want = 64 },
     };
     for (cases) |tc| {
         const v = verifyRows(tc.o);

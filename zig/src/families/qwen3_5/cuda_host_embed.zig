@@ -3,7 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 
 /// What a load has to leave room for: the server's room before it, one stream's window, and the drafter's directory.
-pub const Fit = struct { room: u64, context: usize, drafter: ?[]const u8, prompt_int8: bool = false };
+pub const Fit = struct { room: u64, context: usize, drafter: ?[]const u8 };
 
 pub fn fromRoom(room: anytype, context: usize, drafts: bool, drafter_dir: ?[]const u8) ?Fit {
     const r = room orelse return null;
@@ -48,12 +48,7 @@ fn measure(e: anytype, io: std.Io, ctx: *const cuda.Context, ck: anytype, fit: ?
     const prompt_rows = e.scratch_rows; // the context's rows, TF_QWEN35_CHUNK_SOLO's at most (cuda_solo.scratchRows)
     const main_rows = @max(prompt_rows, e.verify_rows);
     var measured = e.*;
-    const main_pending = try scratch.scratch(&measured, main_rows, .measure);
-    const int8_pending = if (f.prompt_int8 and @import("cuda_prompt_int8.zig").geometryHasAffine4Layers(e.g)) blk: {
-        const k = @max(e.g.intermediate, e.g.valueWidth(), e.g.attnWidth(), e.g.hidden);
-        break :blk cuda.w4a8.Kernels.scratch(prompt_rows, k);
-    } else 0;
-    const pending = main_pending + int8_pending;
+    const pending = try scratch.scratch(&measured, main_rows, .measure);
     const extra_shards: u64 = if (e.g.tfq3) tfq3w.shardBytes(e.gpa, io, e.dir) else 0;
     if (!mapped(unified, f.room, bytes + extra_shards + pending + others, stream, beside)) return bytes;
     if (e.g.tfq3 and !tfq3w.hasBf16Embed(ck, e.g)) return bytes;

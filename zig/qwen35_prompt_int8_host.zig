@@ -16,7 +16,10 @@ const Trace = struct {
     var allocations: usize = 0;
     var frees: usize = 0;
     var last_alloc_bytes: usize = 0;
+    var host_allocs: usize = 0;
+    var host_frees: usize = 0;
     var fail = false;
+    var fail_host_alloc = false;
     var fail_after: ?usize = null;
     var exceptional: u32 = 0;
     fn reset() void {
@@ -24,9 +27,22 @@ const Trace = struct {
         allocations = 0;
         frees = 0;
         last_alloc_bytes = 0;
+        host_allocs = 0;
+        host_frees = 0;
         fail = false;
+        fail_host_alloc = false;
         fail_after = null;
         exceptional = 0;
+    }
+    fn hostAlloc(out: *?*anyopaque, _: usize, _: c_uint) callconv(.c) cuda.abi.Result {
+        host_allocs += 1;
+        if (fail_host_alloc) return cuda.abi.error_not_ready;
+        out.* = @ptrFromInt(0x800000 + host_allocs * 0x10000);
+        return 0;
+    }
+    fn hostFree(_: ?*anyopaque) callconv(.c) cuda.abi.Result {
+        host_frees += 1;
+        return 0;
     }
     fn alloc(out: *cuda.abi.DevicePtr, len: usize) callconv(.c) cuda.abi.Result {
         allocations += 1;
@@ -194,6 +210,7 @@ test "prompt int8: hand-built projection fixture initializes all newly read sele
     try T.expect(!e.int8.on and e.int8.buf == null and e.int8.flag == null and e.int8.ws == 0);
     try T.expect(e.scratch_buf == null and e.scratch_capacity == 0);
     try T.expectEqual(q.engine.most_verify, e.verify_rows);
+    try T.expectEqual(@as(usize, 0), e.host_logits_rows);
     try T.expect(!e.affine.half_prompt);
     try T.expectEqual(@as(usize, 4), @intFromPtr(e.affine.prefill22_fn.handle));
 }
@@ -253,6 +270,42 @@ test "prompt int8: forward rejects rows beyond reserved int8 workspace before la
     try T.expectEqual(@as(usize, 0), Trace.count);
 }
 
+test "prompt int8: Engine.forward pre-ensures host_logits before mutating cache or launching GPU work" {
+    var d: cuda.Driver = undefined;
+    var e = engine(&d);
+    d.api.cuMemHostAlloc = Trace.hostAlloc;
+    d.api.cuMemFreeHost = Trace.hostFree;
+    e.learning = null;
+    e.mtp_prompt = .{};
+    e.g.q_heads = 2;
+    e.g.kv_heads = 1;
+    e.g.context = 128;
+    e.g.vocab = 64;
+    e.g.heads = true;
+    e.scratch_capacity = 64;
+    e.verify_rows = 16;
+    e.host_logits = .{ .d = &d, .bytes = @as([*]align(16) u8, @ptrFromInt(0x700000))[0..128] };
+    e.host_logits_rows = 1;
+
+    var cache = capacityCache(&d);
+    cache.len = 3;
+    const parts = [_]q.engine.Part{.{ .cache = &cache, .rows = 4 }};
+    const ids: [4]u32 = @splat(0);
+
+    Trace.reset();
+    Trace.fail_host_alloc = true;
+    try T.expectError(error.NotReady, e.forward(&parts, &ids, .logits));
+    // Pre-flight OOM stops before advancing cache, bumping epoch, freeing old host_logits, or launching kernels.
+    try T.expectEqual(@as(usize, 0), Trace.count);
+    try T.expectEqual(@as(usize, 1), Trace.host_allocs);
+    try T.expectEqual(@as(usize, 0), Trace.host_frees);
+    try T.expectEqual(@as(usize, 3), cache.len);
+    try T.expect(cache.last == null);
+    try T.expectEqual(@as(u64, 0), e.mtp_prompt.epoch);
+    try T.expectEqual(@as(usize, 1), e.host_logits_rows);
+    try T.expectEqual(@as(usize, 0x700000), @intFromPtr(e.host_logits.bytes.ptr));
+}
+
 test "prompt int8: large GDN groups retain four separate quantized projections" {
     var d: cuda.Driver = undefined;
     var e = engine(&d);
@@ -296,7 +349,7 @@ test "prompt int8: non-.a4 checkpoints skip W4A8 scratch allocation and .a4 chec
     const p_bf: q.engine.Proj = .{ .bf = .{ .w = 1, .n = 64, .k = 256 } };
     const p_ql: q.engine.Proj = .{ .ql = undefined };
 
-    // Every non-.a4 checkpoint skips W4A8 scratch completely (even if lm_head is .a4, since head is never prompted).
+    // Every non-.a4 target skips W4A8 scratch at open (an .a4 lm_head is only prompted if DSpine attaches later).
     e.head = p_a4;
     for ([_]q.engine.Proj{ p_an, p_x3, p_tfq3, p_bf, p_ql }) |proj| {
         var layers = [_]q.engine.Layer{ layerWith(proj, true, false), layerWith(proj, false, false) };
@@ -309,12 +362,21 @@ test "prompt int8: non-.a4 checkpoints skip W4A8 scratch allocation and .a4 chec
         try T.expectEqual(@as(usize, 0), Trace.frees);
     }
 
-    // MoE with non-.a4 mixers skips; MoE with .a4 mixer enables.
+    // MoE with non-.a4 mixers skips; MoE with an .a4 mixer enables and allocates exact workspace.
     var moe_an = [_]q.engine.Layer{ layerWith(p_an, true, true), layerWith(p_an, false, true) };
     e.layers = &moe_an;
     Trace.reset();
     try T.expect(!try q.prompt_int8.enableForLoaded(&e));
     try T.expectEqual(@as(usize, 0), Trace.allocations);
+    var moe_a4 = [_]q.engine.Layer{ layerWith(p_an, true, true), layerWith(p_a4, false, true) };
+    e.layers = &moe_a4;
+    Trace.reset();
+    try T.expect(try q.prompt_int8.enableForLoaded(&e));
+    try T.expectEqual(@as(usize, 2), Trace.allocations);
+    try T.expectEqual(@as(usize, 42_467_328), Trace.last_alloc_bytes);
+    try T.expect(e.int8.on and e.int8.capacity == 4096);
+    e.int8.deinit();
+    try T.expectEqual(@as(usize, 2), Trace.frees);
 
     // Mixed checkpoint with a single .a4 layer projection enables and reserves exact 40.50 MiB at 4K / 20.25 MiB at 2K.
     var mixed = [_]q.engine.Layer{ layerWith(p_an, true, false), layerWith(p_an, false, false) };
@@ -341,4 +403,69 @@ test "prompt int8: non-.a4 checkpoints skip W4A8 scratch allocation and .a4 chec
     try T.expectError(error.ScratchGrowFailed, q.prompt_int8.enableForLoaded(&e));
     try T.expectEqual(@as(usize, 1), Trace.frees);
     try T.expect(!e.int8.on and e.int8.buf == null and e.int8.flag == null and e.int8.capacity == 0);
+}
+
+test "prompt int8: attached .a4 MTP and DSpine consumers enable W4A8 on non-.a4 targets while plain DFlash2 skips" {
+    var d: cuda.Driver = undefined;
+    var e = engine(&d);
+    e.g = .{ .hidden = 256, .intermediate = 512, .layers = 2, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 1, .kv_heads = 1, .eps = 1e-6, .tied = false, .context = 4096, .linear = @splat(true) };
+    e.g.linear[1] = false;
+    e.scratch_rows = 256;
+
+    const p_a4: q.engine.Proj = .{ .a4 = weight };
+    const p_an: q.engine.Proj = .{ .an = .{ .w = 1, .s = 2, .b = 3, .n = 64, .k = 256, .npad = 64, .bits = 3 } };
+    const p_ql: q.engine.Proj = .{ .ql = undefined };
+
+    // ModelOpt target skips target-layer W4A8, then an attached routed `.a4` MTP enables it and dispatches W4A8.
+    var modelopt_layers = [_]q.engine.Layer{ layerWith(p_ql, true, true), layerWith(p_ql, false, true) };
+    e.layers = &modelopt_layers;
+    Trace.reset();
+    try T.expect(!try q.prompt_int8.enableForLoaded(&e));
+    try T.expectEqual(@as(usize, 0), Trace.allocations);
+
+    const FakeMtp = struct { fc_e: q.engine.Proj, fc_h: q.engine.Proj, q: q.engine.Proj, k: q.engine.Proj, v: q.engine.Proj, o: q.engine.Proj, mlp: q.engine.Mlp };
+    const non_a4_mtp: FakeMtp = .{ .fc_e = p_an, .fc_h = p_an, .q = p_an, .k = p_an, .v = p_an, .o = p_an, .mlp = .{ .dense = .{ .gate = p_an, .up = p_an, .down = p_an } } };
+    try T.expect(!q.prompt_int8.hasAffine4Mtp(non_a4_mtp));
+    const dense_a4_mtp: FakeMtp = .{ .fc_e = p_an, .fc_h = p_an, .q = p_an, .k = p_an, .v = p_an, .o = p_an, .mlp = .{ .dense = .{ .gate = p_an, .up = p_an, .down = p_a4 } } };
+    try T.expect(q.prompt_int8.hasAffine4Mtp(dense_a4_mtp));
+    const routed_a4_mtp: FakeMtp = .{ .fc_e = p_a4, .fc_h = p_a4, .q = p_a4, .k = p_a4, .v = p_a4, .o = p_a4, .mlp = .{ .moe = .{ .router = 0, .experts = undefined } } };
+    try T.expect(q.prompt_int8.hasAffine4Mtp(routed_a4_mtp));
+
+    // Enabling for MTP with 512-row prompt KV tile sizes workspace to max(scratch_rows=256, 512) = 512.
+    try T.expect(try q.prompt_int8.enableForConsumer(&e, 512));
+    try T.expectEqual(@as(usize, 2), Trace.allocations);
+    try T.expect(e.int8.on and e.int8.capacity == 512);
+    // Repeated enableForConsumer on already-on engine with sufficient capacity is a no-op and returns false.
+    try T.expect(!try q.prompt_int8.enableForConsumer(&e, 512));
+    try T.expectEqual(@as(usize, 2), Trace.allocations);
+    Trace.count = 0;
+    try e.projSums(routed_a4_mtp.fc_e, 0x10000, 0x20000, 0x30000, 64, true, 0);
+    try T.expectEqualSlices(usize, &.{ 8, 9 }, Trace.ids[0..2]);
+    e.int8.deinit();
+    try T.expectEqual(@as(usize, 2), Trace.frees);
+
+    // Non-.a4 target with `.a4` lm_head enables W4A8 for DSpine above cutoff, not for plain DFlash2 or rank <= 16.
+    const Kind = q.draft.Config.Kind;
+    e.head = p_a4;
+    try T.expect(q.prompt_int8.hasAffine4DSpine(true, p_a4, Kind.dspine, 64));
+    try T.expect(!q.prompt_int8.hasAffine4DSpine(true, p_a4, Kind.dspine, 16));
+    try T.expect(!q.prompt_int8.hasAffine4DSpine(true, p_a4, Kind.dflash2, 64));
+    try T.expect(!q.prompt_int8.hasAffine4DSpine(true, p_an, Kind.dspine, 64));
+    try T.expect(!q.prompt_int8.hasAffine4DSpine(false, p_a4, Kind.dspine, 64));
+
+    Trace.reset();
+    try T.expect(try q.prompt_int8.enableForConsumer(&e, 64));
+    try T.expectEqual(@as(usize, 2), Trace.allocations);
+    try T.expect(e.int8.on and e.int8.capacity == 256); // max(scratch_rows=256, rank=64)
+    try q.draft.precision.project(&e, e.head, 0x10000, 0x20000, 0x30000, 64, .prompt, q.draft.precision.dflash_projection_prompt_cutoff);
+    try T.expectEqualSlices(usize, &.{ 8, 9 }, Trace.ids[0..2]);
+    e.int8.deinit();
+    try T.expectEqual(@as(usize, 2), Trace.frees);
+
+    // OOM after flag allocation in enableForConsumer rolls back flag cleanly with zero leaks.
+    Trace.reset();
+    Trace.fail_after = 1;
+    try T.expectError(error.ScratchGrowFailed, q.prompt_int8.enableForConsumer(&e, 64));
+    try T.expectEqual(@as(usize, 1), Trace.frees);
+    try T.expect(!e.int8.on and e.int8.flag == null and e.int8.buf == null and e.int8.capacity == 0);
 }

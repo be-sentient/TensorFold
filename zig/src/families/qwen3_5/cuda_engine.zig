@@ -475,6 +475,7 @@ pub const Engine = struct {
         try e.admit(parts, ids, keep);
         try scratch_memory.requireCapacity(e.scratch_capacity, total);
         if (!keep.verifies() and e.int8.on and total > e.int8.capacity) return error.PromptInt8CapacityExceeded;
+        if (e.g.heads and (keep == .logits or keep == .last)) try @import("cuda_engine_tail.zig").ensureHostLogits(e, if (keep.verifies()) total else 1);
         e.mtp_prompt.epoch +%= 1;
         const g = e.g;
         const record = keep.verifies();

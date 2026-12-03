@@ -24,7 +24,6 @@ pub fn ensureHostLogits(e: anytype, rows: usize) !void {
     e.host_logits = replacement;
     e.host_logits_rows = rows;
     if (had) old.free();
-    replacement = undefined;
 }
 
 /// Free whatever pinned `host_logits` capacity is currently held, idempotently.

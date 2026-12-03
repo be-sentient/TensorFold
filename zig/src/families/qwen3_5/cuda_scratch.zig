@@ -22,15 +22,10 @@ pub fn argmaxSlices(vocab: usize) usize {
     return (vocab + 4095) / 4096;
 }
 
-/// Smallest captured verify bucket holding `rows` rows (matches cuda_shapes.Shape.init).
-pub fn verifyBucket(rows: usize) usize {
-    return if (rows <= 1) 1 else if (rows <= 4) 4 else if (rows <= 8) 8 else std.mem.alignForward(usize, rows, 16);
-}
-
 /// Validate `verify_rows` and round up to its captured bucket ceiling (never past `most_verify`).
 pub fn verifyScratchRows(verify_rows: usize) !usize {
     if (verify_rows == 0 or verify_rows > most_verify) return error.InvalidScratchRows;
-    return verifyBucket(verify_rows);
+    return Round.verifyBucket(verify_rows);
 }
 
 /// Startup `verify_rows`: at least `min_verify`, keeping `most_verify` when odd groups use decode partials.

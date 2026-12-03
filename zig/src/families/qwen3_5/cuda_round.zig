@@ -57,6 +57,10 @@ pub fn steps(st: []u8) []slots.Step {
 pub fn variant(peak: usize) usize {
     return if (peak <= 1) 1 else if (peak <= 2) 2 else if (peak <= 4) 4 else if (peak <= 8) 8 else 16;
 }
+/// Smallest captured verify bucket holding `rows` rows (1, 4, 8, or multiples of 16).
+pub fn verifyBucket(rows: usize) usize {
+    return if (rows <= 1) 1 else if (rows <= 4) 4 else if (rows <= 8) 8 else std.mem.alignForward(usize, rows, 16);
+}
 pub fn build(st: []u8, parts: []const @import("cuda_engine.zig").Part, record: bool) !usize {
     var scratch: [max_rows * @sizeOf(usize)]u8 align(@alignOf(usize)) = undefined;
     return buildWithScratch(st, parts, record, &scratch);
