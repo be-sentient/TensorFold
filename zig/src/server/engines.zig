@@ -102,6 +102,7 @@ pub fn offer(a: Allocator) !device.Offer {
         .families = families,
         .kernel_sms = if (@hasDecl(native, "kernel_sms")) native.kernel_sms else null,
         .cuda_reserve = if (@hasDecl(native, "budget")) cudaReserve else null,
+        .cuda_budget_rule = if (@hasDecl(native, "budget")) native.budget.budgetRule else null,
         .metal_share = if (@hasDecl(native, "load_share_percent")) native.load_share_percent else 70,
         .margin = @import("sys").memory_policy.margin,
     };

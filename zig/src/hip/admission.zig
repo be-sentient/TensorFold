@@ -102,7 +102,7 @@ pub fn badSetting(a: std.mem.Allocator, err: PlanError, env: Env) ![]const u8 {
     };
     const raw = if (err == error.BadReserve) env.reserve else env.limit;
     const forms: []const u8 = if (err == error.BadReserve)
-        "a number of GiB from 0.5 (2 on shared memory) to the memory's size"
+        "a number of GiB from 0.5 (2 on >= 16 GiB shared memory) to the memory's size"
     else
         "a positive number of GiB whose byte count fits in a 64-bit size";
     return std.fmt.allocPrint(a, "{s}=\"{f}\": expected {s}", .{ name, std.zig.fmtString(raw orelse ""), forms });

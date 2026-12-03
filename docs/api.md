@@ -1172,13 +1172,13 @@ On a unified-memory GPU (the DGX Spark's GB10), the CUDA server's allocations co
 charged to a container's memory limit (`docker run --memory`, cgroup `memory.max`): the limit neither caps the
 model's weights and cache nor keeps them from crowding other work on the machine. The startup budget is the host's
 `MemAvailable`, at most the free memory CUDA reports plus the checkpoint's own cached bytes, less a reserve (a tenth
-of RAM, at least 4 GiB). The checkpoint's clean pages stay in the page cache; they are reclaimed when CUDA needs
+of RAM, at least 4 GiB, or a quarter of RAM, at least 1 GiB, on compact unified hosts under 16 GiB such as Jetson Orin Nano 8 GB). The checkpoint's clean pages stay in the page cache; they are reclaimed when CUDA needs
 them, so the first prompt does not fault the weights back in. Other memory on the box still bounds the budget.
 On native CUDA, a stream's window is `--context`, the model's own window at `--context 0`, or, when it is unset, the
 family's default capped at the model's own window; on the paged families the streams and pages then fill the budget up
 to the streams' windows plus the cache's pages, so once those exceed it, the free memory after load is the reserve.
 To leave room for other containers, start the server with a smaller `--context` or `--parallel`.
-`TENSORFOLD_MEMORY_RESERVE_GIB` replaces that reserve (at least 2 GiB) when you know the machine's headroom: a larger
+`TENSORFOLD_MEMORY_RESERVE_GIB` replaces that reserve (at least 2 GiB, or 0.5 GiB on compact unified hosts under 16 GiB) when you know the machine's headroom: a larger
 one leaves more for other work, a smaller one more for KV caches. The reserve also carries CUDA context, NCCL and
 workspace memory the estimate does not count, and exhausting a unified GPU's memory can freeze the host, so lower it
 only with room to spare.
@@ -1201,7 +1201,7 @@ The settings that decide each part:
 
 | Setting | Kind | Scope | Unset | What it decides | Read in |
 |---|---|---|---|---|---|
-| `TENSORFOLD_MEMORY_RESERVE_GIB` | environment | the host: every CUDA native family, each rank at load | a tenth of RAM, at least 4 GiB (unified); a 32nd of the card, at least 1 GiB (discrete) | what the budget leaves free | `zig/src/native/cuda_family_memory.zig`, `cuda_memory.zig` |
+| `TENSORFOLD_MEMORY_RESERVE_GIB` | environment | the host: every CUDA native family, each rank at load | a tenth of RAM, at least 4 GiB (unified >= 16 GiB); a quarter of RAM, at least 1 GiB (unified < 16 GiB); a 32nd of the card, at least 1 GiB (discrete) | what the budget leaves free | `zig/src/native/cuda_family_memory.zig`, `cuda_memory.zig` |
 | `TENSORFOLD_CUDA_MEMORY_LIMIT_GB` | environment | the host: every CUDA native family, each rank at load | none | a cap on the budget, the weights included | `zig/src/native/cuda_family_memory.zig`, `cuda_memory.zig` |
 | `--context` | flag | the launch | the family's default, capped at the model's own window | a stream's window; `0` takes the model's own | `zig/src/server/cli.zig`, `zig/src/native/cuda_window.zig` |
 | `--parallel` | flag | the launch | `auto`: up to 8 | the streams | `zig/src/server/cli.zig` |

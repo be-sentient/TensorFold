@@ -264,3 +264,36 @@ test "Windows pool: WSL2 reads it too, TENSORFOLD_UNIFIED_HOST_COUNTS takes only
     Fake.host_counts = null;
     try t.expectEqual(@as(u64, 24 << 30), (try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)).?.free);
 }
+
+test "compact unified Linux board (8 GiB Jetson): quarter default reserve and 0.5 GiB explicit floor" {
+    var driver: cuda.Driver = undefined;
+    driver.api.cuDeviceGetAttribute = Fake.attribute;
+    driver.api.cuMemGetInfo_v2 = Fake.memInfo;
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    var problem: []const u8 = "";
+    Fake.missing = false;
+    Fake.integrated = 1;
+    Fake.host_counts = null;
+    Fake.wsl_distro = null;
+    Fake.text = "MemTotal: 8388608 kB\nMemAvailable: 6291456 kB\n"; // 8 GiB total, 6 GiB available
+    Fake.zones = null;
+    Fake.card_free = 6 << 30;
+    defer Fake.card_free = 40 << 30;
+    defer Fake.reserve = null;
+
+    Fake.reserve = null;
+    const def = (try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)).?;
+    try t.expectEqual(@as(u64, 2 << 30), def.reserve);
+    try t.expectEqual(@as(u64, 4 << 30), def.room(0));
+
+    Fake.reserve = "0.5";
+    const explicit = (try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)).?;
+    try t.expectEqual(@as(u64, 1 << 29), explicit.reserve);
+
+    Fake.reserve = "0.25";
+    problem = "";
+    try t.expect((try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)) == null);
+    try t.expect(std.mem.indexOf(u8, problem, "from 0.5 to the memory's size") != null);
+}

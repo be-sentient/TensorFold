@@ -20,9 +20,11 @@ const cuda_families = [_]support.Family{
     .{ .model_type = "minimax_m3_vl", .formats = &.{"mlx-q3g64"} },
 };
 
-/// cuda_memory.reserveBytes' defaults: unified a tenth (at least 4 GiB), discrete a 32nd (at least 1 GiB).
+/// Mirrors cuda_memory.reserveBytes: unified <16 GiB a quarter (>=1 GiB), >=16 GiB a tenth (>=4 GiB), discrete 1/32.
 fn reserve(total: u64, unified: bool) u64 {
-    return if (unified) @max(4 << 30, total / 10) else @max(1 << 30, total / 32);
+    if (!unified) return @max(1 << 30, total / 32);
+    if (total > 0 and total < 16 * @as(u64, 1 << 30)) return @max(1 << 30, total / 4);
+    return @max(4 << 30, total / 10);
 }
 
 const metal: support.Offer = .{ .version = "test", .backends = &.{"metal"}, .families = &metal_families };
@@ -95,6 +97,32 @@ test "device support: a GB10 runs CUDA on unified memory, MiniMax included" {
     try t.expectEqual(m.ram - m.ram / 10, s.budget);
     try t.expect(std.mem.indexOf(u8, s.budget_rule, "system RAM") != null);
     try t.expectEqualStrings("cuda", (try support.derive(a, quick, release)).backend.?); // the quick scan agrees
+}
+
+test "device support: an 8 GiB unified Jetson Orin Nano (sm_87) uses the compact unified reserve rule" {
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var m = try driver(try parse.linux(a, "aarch64", fx.gb10), a, 87, 0, true, "Orin");
+    m.ram = 8 << 30;
+    const sm87: support.Offer = .{ .version = "test", .backends = &.{"cuda"}, .families = &cuda_families, .kernel_sms = &.{87}, .cuda_reserve = reserve };
+    const s = try support.derive(a, m, sm87);
+    try t.expectEqualStrings("cuda", s.backend.?);
+    try t.expect(s.certain);
+    try t.expectEqual(@as(u64, 6 << 30), s.budget);
+    try t.expect(std.mem.indexOf(u8, s.budget_rule, "a quarter, at least 1 GiB") != null);
+    m.ram = 16 << 30;
+    const s16 = try support.derive(a, m, sm87);
+    try t.expectEqual(@as(u64, 12 << 30), s16.budget);
+    try t.expect(std.mem.indexOf(u8, s16.budget_rule, "a tenth, at least 4 GiB") != null);
+    const custom_hook = struct {
+        fn rule(_: u64, _: bool) []const u8 {
+            return "injected cuda rule";
+        }
+    };
+    var hooked = sm87;
+    hooked.cuda_budget_rule = custom_hook.rule;
+    try t.expectEqualStrings("injected cuda rule", (try support.derive(a, m, hooked)).budget_rule);
 }
 
 test "device support: a Hopper GPU is refused by name, and serve refuses only with a recorded kernel list" {
