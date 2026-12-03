@@ -325,3 +325,21 @@ test "disk identity: Nemotron CUDA resolved checkpoint math, expert ranks and gr
     e.nch = 64; // a longer --context on our glue: more chunk programs a row, whose merge reads only its own
     try fixture.misses(before, try nemotronKey(&x, &e), changed.items);
 }
+
+test "attachKeptChecked routes family open refusals like ProbeContextTooSmall through F.explain" {
+    var e: qwen.Engine = undefined;
+    var target: qwen.reuse.Target = .{ .e = &e, .caches = undefined, .seen = undefined, .capacity = 2 };
+    const loaded = .{ .backend = @as(@import("lanes").backend.Backend, undefined), .target = &target };
+    var problem: []const u8 = "";
+    const o: @import("engine_api").Open = .{ .dir = "", .model_type = qwen.native.model_type };
+    const ok = try disk.attachKeptChecked(qwen.native, qwen.native.kept_disk, t.allocator, t.io, undefined, o, "/r", null, loaded, undefined, &problem);
+    try t.expect(!ok);
+    try t.expectEqualStrings(qwen.native.explain(null, error.ProbeContextTooSmall).?, problem);
+    // Unexplained errors from attachKept still propagate to the caller unchanged.
+    const FailK = struct {
+        pub fn attach(_: std.mem.Allocator, _: std.Io, _: *const cuda.Context, _: @import("engine_api").Open, _: []const u8, _: ?[]const u8, _: anytype, _: *@import("engine_api").prompt_cache.Store) !void {
+            return error.InjectedUnexplained;
+        }
+    };
+    try t.expectError(error.InjectedUnexplained, disk.attachKeptChecked(qwen.native, FailK, t.allocator, t.io, undefined, o, "/r", null, loaded, undefined, &problem));
+}

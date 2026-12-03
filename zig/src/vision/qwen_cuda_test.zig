@@ -332,7 +332,7 @@ test "a resumed prompt sends only the images past its resume through the tower, 
     try t_.expectEqual(a.plan.delta, b.plan.delta);
 }
 
-test "vision patchCapacity derives scratch size from image/video tokens and clamps at max_patches" {
+test "vision patchCapacity derives scratch size from image tokens and clamps at max_patches" {
     const t_ = std.testing;
     // Qwen3.5-4B vision tower geometry: hidden=1024, heads=16, depth=24, intermediate=4096, out_hidden=2560.
     const q4b: v.Config = .{ .hidden = 1024, .heads = 16, .depth = 24, .intermediate = 4096, .out_hidden = 2560, .image_token = 50, .video_token = 51, .vision_start = 52, .vision_end = 53 };
@@ -361,34 +361,45 @@ test "vision patchCapacity derives scratch size from image/video tokens and clam
     try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = 4096, .max_images = 4 }));
     try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = 8192, .max_images = 4 }));
     try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = std.math.maxInt(u32), .max_images = 4 }));
-
-    // When a limits struct includes video_tokens larger than image_tokens, the larger budget wins.
-    const VideoLimits = struct { image_tokens: u32, video_tokens: u32, max_images: u32 };
-    try t_.expectEqual(@as(usize, 4096), v.patchCapacity(VideoLimits{ .image_tokens = 512, .video_tokens = 1024, .max_images = 4 }));
-    try t_.expectEqual(@as(usize, 4096), v.patchCapacity(VideoLimits{ .image_tokens = 1024, .video_tokens = 512, .max_images = 4 }));
-    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(VideoLimits{ .image_tokens = 512, .video_tokens = 16384, .max_images = 4 }));
 }
 
-test "Tower.encodeWith respects right-sized t.max_patches workspace bounds and rejects oversized grids" {
+test "Tower.encodeWith respects right-sized t.max_patches, keeps GEMM spans disjoint, and rejects oversized grids" {
     const t_ = std.testing;
     var d: cuda.Driver = undefined;
     var t: v.Tower = undefined;
     M.setup(&d, &t);
-    t.max_patches = 8; // 2 visual tokens (e.g. one 2x4 grid)
+    t.max_patches = 8; // 2 visual tokens (2x4 grid) on wide out_hidden=2560, narrow hidden=intermediate=64
+    const scratch_start = t.scratch;
     const scratch_end = t.scratch + v.Tower.scratchBytes(t.c, t.max_patches);
     const BoundsMM = struct {
         lib: *const cuda.cublaslt.Library,
         var calls: usize = 0;
+        var base: u64 = 0;
+        var limit: u64 = 0;
         var last_end: u64 = 0;
         var min_ws: usize = std.math.maxInt(usize);
-        pub fn run(_: *@This(), _: usize, _: usize, _: usize, _: u64, _: u64, _: u64, ws: u64, ws_len: usize, _: cuda.Stream) !void {
+        fn disjoint(a0: u64, a1: u64, b0: u64, b1: u64) bool {
+            return a1 <= b0 or b1 <= a0;
+        }
+        pub fn run(_: *@This(), m: usize, n: usize, k: usize, x: u64, _: u64, out: u64, ws: u64, ws_len: usize, _: cuda.Stream) !void {
+            const x_end = x + m * k * 2;
+            const out_end = out + m * n * 4;
+            const ws_end = ws + ws_len;
+            try t_.expect(x >= base and x_end <= limit);
+            try t_.expect(out >= base and out_end <= limit);
+            try t_.expect(ws >= base and ws_end <= limit);
+            try t_.expect(disjoint(x, x_end, out, out_end));
+            try t_.expect(disjoint(x, x_end, ws, ws_end));
+            try t_.expect(disjoint(out, out_end, ws, ws_end));
             calls += 1;
-            last_end = ws + ws_len;
+            last_end = ws_end;
             min_ws = @min(min_ws, ws_len);
         }
         pub fn deinit(_: *@This()) void {}
     };
     BoundsMM.calls = 0;
+    BoundsMM.base = scratch_start;
+    BoundsMM.limit = scratch_end;
     BoundsMM.last_end = 0;
     BoundsMM.min_ws = std.math.maxInt(usize);
     const ok_px = try t_.allocator.alloc(f32, 8 * v.patch_width);

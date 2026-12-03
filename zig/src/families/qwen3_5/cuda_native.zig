@@ -38,6 +38,7 @@ pub const default_context: i64 = 32768;
 /// A plain BF16 checkpoint's preflight counts its text tensors, not the tower and MTP in its shards.
 pub const textWeightBytes = @import("cuda_bf16_bytes.zig").textWeightBytes;
 pub const visionBytes = @import("cuda_bf16_bytes.zig").visionBytes;
+pub const visionBytesFor = @import("cuda_bf16_bytes.zig").visionBytesFor;
 /// BF16 serves decisions with a joint head, chat with a tower and no head (cuda_decide.chat); text-only is refused.
 pub const decision_formats: []const []const u8 = &.{"bf16"};
 const decide = @import("cuda_decide.zig");
@@ -547,7 +548,6 @@ pub const Lanes = struct {
             try cache.keep(self.e, path);
         }
     }
-
     fn draftFn(_: *anyopaque, requests: []const be.DraftRequest) !void {
         for (requests) |r| if (r.depth != 0) return error.QwenCheckpointHasNoDraftHead;
     }

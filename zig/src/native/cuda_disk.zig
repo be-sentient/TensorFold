@@ -253,6 +253,18 @@ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, 
     }
 }
 
+/// `attachKept`, turning any family open refusal (`F.explain(null, err)`) into `problem` (returns false).
+pub fn attachKeptChecked(comptime F: type, comptime K: type, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store, problem: *[]const u8) !bool {
+    attachKept(K, F.model_type, a, io, ctx, o, root, kernels, loaded, store) catch |err| {
+        if (comptime @hasDecl(F, "explains_open")) if (F.explain(null, err)) |why| {
+            problem.* = why;
+            return false;
+        };
+        return err;
+    };
+    return true;
+}
+
 /// K.staging, else null (the store's default); a K that declares attach opens the store itself, its staging unread.
 fn stagingOf(comptime K: type, t: anytype) ?u64 {
     return if (@hasDecl(K, "staging")) K.staging(t) else null;

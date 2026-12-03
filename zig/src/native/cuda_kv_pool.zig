@@ -174,7 +174,7 @@ pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, win
         room -| (@as(u64, all.lanes - 1) *| (l.fixed_bytes +| (l.pages(out.window) + l.runPages()) *| l.pageBytes()))
     else
         all.snaps * l.snap_bytes + all.copied + all.kept;
-    out.cache = budget.cacheBytesWithFloor(null, left, 0, if (compact) 0 else 16 << 30);
+    out.cache = budget.cacheBytesCompact(null, left, 0, compact);
     return out;
 }
 
@@ -229,9 +229,9 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: 
         .most = named(o) orelse std.math.maxInt(usize),
     };
     // on pages the plan set the cache aside already; `held` counts every stream at a whole window
-    if (comptime !@hasDecl(F, "snap_slots")) return .{ .snaps = 0, .copied = if (!@hasDecl(F, "snap_save")) 0 else if (paged) |p| p.copied + p.kept else budget.cacheBytesWithFloor(o.prompt_cache_gib, room, held, if (compact) 0 else 16 << 30), .snap_bytes = 0 }; // kept: the store's budget, held as pool pages
+    if (comptime !@hasDecl(F, "snap_slots")) return .{ .snaps = 0, .copied = if (!@hasDecl(F, "snap_save")) 0 else if (paged) |p| p.copied + p.kept else budget.cacheBytesCompact(o.prompt_cache_gib, room, held, compact), .snap_bytes = 0 }; // kept: the store's budget, held as pool pages
     const b: u64 = loaded.snap_bytes;
-    const s = if (paged) |p| kv_pool.split(p.snaps * b + p.copied, b, p.snaps) else kv_pool.split(budget.cacheBytesWithFloor(o.prompt_cache_gib, room, held, if (compact) 0 else 16 << 30), b, named(o));
+    const s = if (paged) |p| kv_pool.split(p.snaps * b + p.copied, b, p.snaps) else kv_pool.split(budget.cacheBytesCompact(o.prompt_cache_gib, room, held, compact), b, named(o));
     return .{ .snaps = s.snaps, .copied = s.copied, .snap_bytes = b };
 }
 

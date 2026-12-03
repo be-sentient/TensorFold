@@ -144,7 +144,12 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
         failed: ?anyerror = null,
         fn at(ptr: *anyopaque, s: *lanes.Stream, mark: u32) void {
             const p: *@This() = @ptrCast(@alignCast(ptr));
-            p.saved = reuse.save(p.t, s, mark) catch |e| {
+            const cache = p.t.caches.get(s) orelse {
+                p.failed = error.UnknownStream;
+                return;
+            };
+            // One-shot startup probe: pass null spares so its temporary buffer frees on drop instead of pinning RAM.
+            p.saved = reuse.saveCache(p.t.e, cache, mark, p.t.seen.get(s) orelse &.{}, p.t.onDevice(), null) catch |e| {
                 p.failed = e;
                 return;
             };

@@ -87,14 +87,18 @@ pub fn counting(m: MemInfo, zones: ?[]const u8) MemInfo {
     return .{ .total = m.total, .available = @min(m.total, m.available +| parked) };
 }
 
+/// Default automatic cache floors on >=16 GiB unified and discrete hosts.
+pub const host_cache_floor: u64 = 8 << 30;
+pub const device_cache_floor: u64 = 16 << 30;
+
 /// Pinned host-cache room, after the CUDA streams when memory is unified.
-pub fn hostCacheBytes(a: std.mem.Allocator, io: std.Io, asked: ?f64, room: u64, streams: u64, unified: bool) u64 {
+pub fn hostCacheBytes(a: std.mem.Allocator, io: std.Io, asked: ?f64, room: u64, streams: u64, unified: bool, compact_unified: bool) u64 {
     const m = if (@import("builtin").os.tag == .windows) windowsMem() orelse return 0 else blk: {
         const text = procText(a, io, "/proc/meminfo") orelse return 0;
         const zones = procText(a, io, "/proc/zoneinfo");
         break :blk counting(meminfo(text) orelse return 0, zones);
     };
-    return hostCacheBudgetFor(asked, m.total, m.available, room, streams, unified);
+    return hostCacheBudgetFor(asked, m.available, room, streams, unified, compact_unified);
 }
 
 /// Half the remaining room, with the old default as a floor, never beyond the room.
@@ -102,24 +106,20 @@ pub fn automaticCache(room: u64, minimum: u64) u64 {
     return @min(room, @max(minimum, room / 2));
 }
 
-/// Automatic cache floor: 0 on compact unified hosts (<16 GiB RAM) so half the remaining room stays free.
-pub fn cacheFloor(minimum: u64, unified: bool, total: u64) u64 {
-    return if (isCompactUnified(unified, total)) 0 else minimum;
-}
-
-/// Unified caches scale after streams (0 floor under 16 GiB RAM); discrete cards keep the 8 GiB default.
-pub fn hostCacheBudgetFor(asked: ?f64, total: u64, available: u64, room: u64, streams: u64, unified: bool) u64 {
+/// Unified caches scale after streams (0 floor on compact unified); discrete cards keep the 8 GiB default.
+pub fn hostCacheBudgetFor(asked: ?f64, available: u64, room: u64, streams: u64, unified: bool, compact_unified: bool) u64 {
     const left = if (unified) @min(available -| streams, room -| streams) else available;
     if (asked) |g| {
         const want = if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
         return @min(want, available / 2);
     }
-    return if (unified) automaticCache(left, cacheFloor(8 << 30, unified, total)) else @min(8 << 30, available / 2);
+    const min_cache: u64 = if (compact_unified) 0 else host_cache_floor;
+    return if (unified) automaticCache(left, min_cache) else @min(host_cache_floor, available / 2);
 }
 
 /// Unified caches scale after streams; discrete cards retain the 8 GiB host default unless explicitly sized.
 pub fn hostCacheBudget(asked: ?f64, available: u64, room: u64, streams: u64, unified: bool) u64 {
-    return hostCacheBudgetFor(asked, 0, available, room, streams, unified);
+    return hostCacheBudgetFor(asked, available, room, streams, unified, false);
 }
 
 /// What GlobalMemoryStatusEx says about physical memory, in bytes (Windows; null where the call fails).
@@ -238,22 +238,18 @@ pub fn growRoom(room: u64, grows: bool) u64 {
     return if (grows) room else 0;
 }
 
-/// Device cache after the streams: explicit, else half the room with `floor_bytes` as floor.
-pub fn cacheBytesWithFloor(asked: ?f64, room: u64, streams: u64, floor_bytes: u64) u64 {
+/// Device cache after the streams: explicit, else half the room with `device_cache_floor` (0 on compact unified).
+pub fn cacheBytesCompact(asked: ?f64, room: u64, streams: u64, compact_unified: bool) u64 {
     const left = room -| streams;
     if (asked) |g| return @min(left, if (g > 0) std.math.lossyCast(u64, g * gib) else 0);
+    const min_cache: u64 = if (compact_unified) 0 else device_cache_floor;
     // A sentinel asks for the historical floor while placement has not counted streams yet.
-    return if (room == std.math.maxInt(u64)) @min(left, floor_bytes) else automaticCache(left, floor_bytes);
-}
-
-/// Device cache after the streams: explicit, else half the room with a 16 GiB floor (0 on <16 GiB unified).
-pub fn cacheBytesFor(asked: ?f64, room: u64, streams: u64, unified: bool, total: u64) u64 {
-    return cacheBytesWithFloor(asked, room, streams, cacheFloor(16 << 30, unified, total));
+    return if (room == std.math.maxInt(u64)) @min(left, device_cache_floor) else automaticCache(left, min_cache);
 }
 
 /// Device cache after the streams: an explicit budget, else half the room with the old 16 GiB floor.
 pub fn cacheBytes(asked: ?f64, room: u64, streams: u64) u64 {
-    return cacheBytesWithFloor(asked, room, streams, 16 << 30);
+    return cacheBytesCompact(asked, room, streams, false);
 }
 
 /// Rows past a stream's window its pages hold: the width a family's load set (`windowRows()`), else `window_rows`.
@@ -390,7 +386,7 @@ test "this host's physical memory reads (Windows)" {
     if (@import("builtin").os.tag != .windows) return error.SkipZigTest;
     const m = windowsMem() orelse return error.SkipZigTest;
     try std.testing.expect(m.total > 0 and m.available <= m.total);
-    try std.testing.expect(hostCacheBytes(std.testing.allocator, std.testing.io, null, 0, 0, false) > 0);
+    try std.testing.expect(hostCacheBytes(std.testing.allocator, std.testing.io, null, 0, 0, false, false) > 0);
 }
 
 test "meminfo: total and available in bytes" {
@@ -579,11 +575,16 @@ test "CUDA cache default on discrete CUDA keeps eight GiB of host snapshots on a
 test "CUDA cache default on compact unified (<16 GiB) takes half the remaining room instead of all of it" {
     const GiB: u64 = 1 << 30;
     const MiB: u64 = 1 << 20;
-    try std.testing.expectEqual(@as(u64, 768 * MiB), hostCacheBudgetFor(null, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
-    try std.testing.expectEqual(@as(u64, 768 * MiB), cacheBytesFor(null, 2 * GiB, 512 * MiB, true, 8 * GiB));
-    try std.testing.expectEqual(@as(u64, 1536 * MiB), hostCacheBudgetFor(null, 12 * GiB, 6 * GiB, 4 * GiB, 1 * GiB, true));
-    try std.testing.expectEqual(@as(u64, 1536 * MiB), cacheBytesFor(null, 4 * GiB, 1 * GiB, true, 12 * GiB));
-    try std.testing.expectEqual(@as(u64, 4 * GiB), hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 8 * GiB, 4 * GiB, true));
-    try std.testing.expectEqual(@as(u64, 10 * GiB), cacheBytesFor(null, 18 * GiB, 8 * GiB, true, 32 * GiB));
-    try std.testing.expectEqual(@as(u64, 6 * GiB), cacheBytesFor(null, 8 * GiB, 2 * GiB, false, 8 * GiB));
+    const compact8 = isCompactUnified(true, 8 * GiB);
+    const compact12 = isCompactUnified(true, 12 * GiB);
+    const full16 = isCompactUnified(true, 16 * GiB);
+    const discrete8 = isCompactUnified(false, 8 * GiB);
+    try std.testing.expect(compact8 and compact12 and !full16 and !discrete8);
+    try std.testing.expectEqual(@as(u64, 768 * MiB), hostCacheBudgetFor(null, 4 * GiB, 2 * GiB, 512 * MiB, true, compact8));
+    try std.testing.expectEqual(@as(u64, 768 * MiB), cacheBytesCompact(null, 2 * GiB, 512 * MiB, compact8));
+    try std.testing.expectEqual(@as(u64, 1536 * MiB), hostCacheBudgetFor(null, 6 * GiB, 4 * GiB, 1 * GiB, true, compact12));
+    try std.testing.expectEqual(@as(u64, 1536 * MiB), cacheBytesCompact(null, 4 * GiB, 1 * GiB, compact12));
+    try std.testing.expectEqual(@as(u64, 4 * GiB), hostCacheBudgetFor(null, 16 * GiB, 8 * GiB, 4 * GiB, true, full16));
+    try std.testing.expectEqual(@as(u64, 10 * GiB), cacheBytesCompact(null, 18 * GiB, 8 * GiB, isCompactUnified(true, 32 * GiB)));
+    try std.testing.expectEqual(@as(u64, 6 * GiB), cacheBytesCompact(null, 8 * GiB, 2 * GiB, discrete8));
 }

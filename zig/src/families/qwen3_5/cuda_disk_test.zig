@@ -13,11 +13,15 @@ const Copy = reuse.Copy;
 
 /// Pinned host memory from the C heap, as the driver would hand it out.
 const HostFake = struct {
+    var live_allocs: usize = 0;
     fn alloc(p: *?*anyopaque, len: usize, _: c_uint) callconv(.c) cuda.abi.Result {
         p.* = std.c.malloc(len);
-        return if (p.* == null) 2 else cuda.abi.success;
+        if (p.* == null) return 2;
+        live_allocs += 1;
+        return cuda.abi.success;
     }
     fn free(p: ?*anyopaque) callconv(.c) cuda.abi.Result {
+        if (p != null) live_allocs -= 1;
         std.c.free(p);
         return cuda.abi.success;
     }
@@ -415,11 +419,15 @@ test "disk probe runs end-to-end through prefill.run on compact contexts (4096, 
                 .seen = &f.seen,
             };
             defer runner.fills.deinit(t.allocator);
+            const allocs_before = HostFake.live_allocs;
             const r = try disk.probe(t.allocator, t.io, .{ .ptr = &runner, .vtable = &Runner.vtable }, &f.t);
             try t.expect(r.hash != 0);
             try t.expect(r.rate > 0 and std.math.isFinite(r.rate));
             try t.expectEqual(@as(usize, 2), runner.e.forwards); // marked cold cut + tail
             try t.expectEqual(@as(usize, 1), runner.releases);
+            // One-shot startup probe must free its temporary pinned buffer rather than retaining it in t.spares.
+            try t.expectEqual(@as(u64, 0), f.t.spares.bytes());
+            try t.expectEqual(allocs_before, HostFake.live_allocs);
         }
     }
     var tiny: Fixture = .{ .d = undefined, .e = undefined };

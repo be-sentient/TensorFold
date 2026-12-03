@@ -22,7 +22,12 @@ pub fn textWeightBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8) !?u64 
 }
 
 /// A BF16 chat tower's weights and one call's scratch on rank 0, which holds it; 0 for other formats and for Clef.
-pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, _: u32) !u64 {
+pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, world: u32) !u64 {
+    return visionBytesFor(a, io, dir, rank, world, 0);
+}
+
+/// `visionBytes` sized for `image_tokens` (0: default max_patches), matching `Vision.open`'s actual scratch allocation.
+pub fn visionBytesFor(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32, _: u32, image_tokens: u32) !u64 {
     if (rank != 0) return 0;
     const g = geometry.Geometry.read(a, io, dir) catch return 0;
     if (!g.bf16 or @import("cuda_decide.zig").present(a, io, dir)) return 0;
@@ -30,7 +35,8 @@ pub fn visionBytes(a: std.mem.Allocator, io: std.Io, dir: []const u8, rank: u32,
     // a tower the CUDA tower cannot read counts nothing here: cuda_decide refuses it by name in the family's open
     const read = v.Settings.read(a, io, dir) catch |err| return if (err == error.OutOfMemory) err else 0;
     const c = (read orelse return 0).tower;
-    return v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, v.max_patches);
+    const cap = v.patchCapacity(.{ .image_tokens = image_tokens, .max_images = 1 });
+    return v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, cap);
 }
 
 const config_text =
@@ -116,6 +122,11 @@ test "BF16 chat preflight: the tower's weights and scratch, none for a decision 
     const v = @import("qwen_vision");
     const c = (try v.Settings.read(a, io, dir)).?.tower;
     try std.testing.expectEqual(@as(u64, v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, v.max_patches)), try visionBytes(a, io, dir, 0, 1));
+    const at512 = try visionBytesFor(a, io, dir, 0, 1, 512);
+    const at576 = try visionBytesFor(a, io, dir, 0, 1, 576);
+    try std.testing.expectEqual(@as(u64, v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, 512 * 4)), at512);
+    try std.testing.expectEqual(@as(u64, v.Tower.weightBytes(c) + v.Tower.scratchBytes(c, 576 * 4)), at576);
+    try std.testing.expect(at512 < at576 and at576 < try visionBytes(a, io, dir, 0, 1));
     // with a joint head beside it, --vision is the decision backbone's refusal (cuda_decide), not a tower budget
     try tmp.dir.writeFile(io, .{ .sub_path = @import("cuda_decide.zig").head_file, .data = "{}" });
     try std.testing.expectEqual(@as(u64, 0), try visionBytes(a, io, dir, 0, 1));

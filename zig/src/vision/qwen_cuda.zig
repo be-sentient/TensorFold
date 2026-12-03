@@ -90,14 +90,10 @@ fn textRope(gpa: std.mem.Allocator, config_json: []const u8) !?u32 {
 /// --vision's limits (native/cuda.zig's): image tokens a request holds in all, and images.
 pub const Limits = struct { image_tokens: u32, max_images: u32 };
 
-/// One tower call's patch capacity from image_tokens (and video_tokens when present), capped at max_patches.
-pub fn patchCapacity(limits: anytype) usize {
-    const per_token: usize = merge * merge;
-    const img_tokens: usize = limits.image_tokens;
-    const vid_tokens: usize = if (comptime @hasField(@TypeOf(limits), "video_tokens")) limits.video_tokens else 0;
-    const tokens = @max(img_tokens, vid_tokens);
-    if (tokens == 0) return max_patches;
-    return @min(max_patches, tokens *| per_token);
+/// One tower call's patch capacity from `limits.image_tokens`, capped at `max_patches`.
+pub fn patchCapacity(limits: Limits) usize {
+    if (limits.image_tokens == 0) return max_patches;
+    return @min(max_patches, @as(usize, limits.image_tokens) *| (merge * merge));
 }
 
 /// A checkpoint's tower and its image processor (core/qwen_vl), read before any CUDA work.
@@ -272,13 +268,19 @@ pub const Tower = struct {
         return n + a(c.headDim() / 4 * 4);
     }
 
+    /// Bytes for the fp32 Linear accumulator `acc`, covering both block projections and merger fc2 (`m4 * out_hidden`).
+    fn accBytes(c: Config, n: usize) usize {
+        const m4 = (n + merge * merge - 1) / (merge * merge);
+        return @max(n * @max(3 * c.hidden, c.intermediate), m4 * c.out_hidden) * 4;
+    }
+
     /// The scratch one tower call of `n` patches needs, in bytes (the patches' bf16 copy included).
     pub fn scratchBytes(c: Config, n: usize) usize {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
         return n * patch_width * 2 + // patches
             2 * n * hidden * 2 + // x, h
-            n * @max(3 * hidden, intermediate) * 4 + // fp32 Linear out
+            accBytes(c, n) + // fp32 Linear out (blocks + merger fc2)
             3 * n * hidden * 2 + // q, k, v
             n * hidden * 2 + // attention out
             n * @max(intermediate, hidden) * 2 + // gelu rows
@@ -354,7 +356,7 @@ pub const Tower = struct {
         const d_px = take_(&cur, n * patch_width * 2);
         const x = take_(&cur, n * hidden * 2);
         const h = take_(&cur, n * hidden * 2);
-        const acc = take_(&cur, n * @max(3 * hidden, intermediate) * 4);
+        const acc = take_(&cur, accBytes(c, n));
         const q = take_(&cur, n * hidden * 2);
         const k = take_(&cur, n * hidden * 2);
         const v = take_(&cur, n * hidden * 2);

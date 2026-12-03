@@ -305,35 +305,37 @@ test "CUDA cache default: compact unified hosts (<16 GiB) leave half the remaini
     const kv_pages = @import("cuda_kv_pool.zig");
     const kv_pool = @import("core").kv_pool;
 
-    // 8 GiB Jetson Orin unified host: room = 2 GiB, streams = 512 MiB -> left = 1.5 GiB -> cache = 768 MiB (50%).
-    try t.expect(mem.isCompactUnified(true, 8 * GiB));
-    try t.expectEqual(@as(u64, 0), mem.cacheFloor(8 * GiB, true, 8 * GiB));
-    try t.expectEqual(@as(u64, 768 * MiB), mem.hostCacheBudgetFor(null, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
-    try t.expectEqual(@as(u64, 768 * MiB), mem.cacheBytesFor(null, 2 * GiB, 512 * MiB, true, 8 * GiB));
+    // 8 GiB Jetson Orin unified pool: Pool.compactUnified() drives both host and device caches identically (50%).
+    const p8: mem.Pool = .{ .free = 4 * GiB, .total = 8 * GiB, .reserve = 2 * GiB, .limit = null, .unified = true };
+    try t.expect(p8.compactUnified());
+    try t.expectEqual(@as(u64, 768 * MiB), mem.hostCacheBudgetFor(null, 4 * GiB, 2 * GiB, 512 * MiB, true, p8.compactUnified()));
+    try t.expectEqual(@as(u64, 768 * MiB), mem.cacheBytesCompact(null, 2 * GiB, 512 * MiB, p8.compactUnified()));
 
-    // 12 GiB unified host (<16 GiB): room = 4 GiB, streams = 1 GiB -> left = 3 GiB -> cache = 1.5 GiB (50%).
-    try t.expect(mem.isCompactUnified(true, 12 * GiB));
-    try t.expectEqual(@as(u64, 1536 * MiB), mem.hostCacheBudgetFor(null, 12 * GiB, 6 * GiB, 4 * GiB, 1 * GiB, true));
-    try t.expectEqual(@as(u64, 1536 * MiB), mem.cacheBytesFor(null, 4 * GiB, 1 * GiB, true, 12 * GiB));
+    // 12 GiB unified pool (<16 GiB): room = 4 GiB, streams = 1 GiB -> left = 3 GiB -> cache = 1.5 GiB (50%).
+    const p12: mem.Pool = .{ .free = 6 * GiB, .total = 12 * GiB, .reserve = 3 * GiB, .limit = null, .unified = true };
+    try t.expect(p12.compactUnified());
+    try t.expectEqual(@as(u64, 1536 * MiB), mem.hostCacheBudgetFor(null, 6 * GiB, 4 * GiB, 1 * GiB, true, p12.compactUnified()));
+    try t.expectEqual(@as(u64, 1536 * MiB), mem.cacheBytesCompact(null, 4 * GiB, 1 * GiB, p12.compactUnified()));
 
     // Explicit --prompt-cache-gib still works unchanged on 8 GiB unified hosts.
-    try t.expectEqual(@as(u64, 0), mem.hostCacheBudgetFor(0, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
-    try t.expectEqual(@as(u64, 1 * GiB), mem.hostCacheBudgetFor(1, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
-    try t.expectEqual(@as(u64, 1 * GiB), mem.cacheBytesFor(1, 2 * GiB, 512 * MiB, true, 8 * GiB));
+    try t.expectEqual(@as(u64, 0), mem.hostCacheBudgetFor(0, 4 * GiB, 2 * GiB, 512 * MiB, true, true));
+    try t.expectEqual(@as(u64, 1 * GiB), mem.hostCacheBudgetFor(1, 4 * GiB, 2 * GiB, 512 * MiB, true, true));
+    try t.expectEqual(@as(u64, 1 * GiB), mem.cacheBytesCompact(1, 2 * GiB, 512 * MiB, true));
 
     // Boundary 16 GiB unified and larger (32 GiB / 96 GiB) preserve the historical 8 GiB / 16 GiB floors.
-    try t.expect(!mem.isCompactUnified(true, 16 * GiB));
-    try t.expect(!mem.isCompactUnified(true, 32 * GiB));
-    try t.expectEqual(@as(u64, 8 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 16 * GiB, 6 * GiB, true));
-    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 8 * GiB, 4 * GiB, true));
-    try t.expectEqual(@as(u64, 10 * GiB), mem.cacheBytesFor(null, 18 * GiB, 8 * GiB, true, 32 * GiB));
-    try t.expectEqual(@as(u64, 20 * GiB), mem.hostCacheBudgetFor(null, 96 * GiB, 96 * GiB, 88 * GiB, 48 * GiB, true));
+    const p16: mem.Pool = .{ .free = 16 * GiB, .total = 16 * GiB, .reserve = 4 * GiB, .limit = null, .unified = true };
+    const p32: mem.Pool = .{ .free = 24 * GiB, .total = 32 * GiB, .reserve = 4 * GiB, .limit = null, .unified = true };
+    try t.expect(!p16.compactUnified() and !p32.compactUnified());
+    try t.expectEqual(@as(u64, 8 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 6 * GiB, true, p16.compactUnified()));
+    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 8 * GiB, 4 * GiB, true, p16.compactUnified()));
+    try t.expectEqual(@as(u64, 10 * GiB), mem.cacheBytesCompact(null, 18 * GiB, 8 * GiB, p32.compactUnified()));
+    try t.expectEqual(@as(u64, 20 * GiB), mem.hostCacheBudgetFor(null, 96 * GiB, 88 * GiB, 48 * GiB, true, false));
 
     // Discrete GPUs (unified = false) keep existing behavior even with 8 GiB or 12 GiB VRAM.
     try t.expect(!mem.isCompactUnified(false, 8 * GiB));
     try t.expect(!mem.isCompactUnified(false, 12 * GiB));
-    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 8 * GiB, 8 * GiB, 8 * GiB, 2 * GiB, false));
-    try t.expectEqual(@as(u64, 6 * GiB), mem.cacheBytesFor(null, 8 * GiB, 2 * GiB, false, 8 * GiB));
+    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 8 * GiB, 8 * GiB, 2 * GiB, false, false));
+    try t.expectEqual(@as(u64, 6 * GiB), mem.cacheBytesCompact(null, 8 * GiB, 2 * GiB, false));
 
     // Device-side KV pool planning & kept() also respect compact unified (left / 2 instead of 100% of left).
     const Copies = struct {

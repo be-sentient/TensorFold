@@ -115,7 +115,13 @@ fn omniVideo(ctx: *anyopaque, a: Allocator, src: api.VideoSource, max_tokens: u3
 
 /// The device bytes a family's tower takes beside its text weights on this rank, 0 without --vision.
 pub fn weightBytes(comptime F: type, a: Allocator, io: std.Io, o: api.Open) !u64 {
-    if (comptime @hasDecl(F, "visionBytes")) if (o.vision != null) return F.visionBytes(a, io, o.dir, o.rank, o.tp); // its holder's rank
+    const vo = o.vision orelse return 0;
+    if (comptime @hasDecl(F, "visionBytesFor")) {
+        const own: ?u32 = comptime if (@hasDecl(F, "default_image_tokens")) F.default_image_tokens else null;
+        const tokens = if (vo.image_tokens_set) vo.image_tokens else own orelse vo.image_tokens;
+        return F.visionBytesFor(a, io, o.dir, o.rank, o.tp, tokens);
+    }
+    if (comptime @hasDecl(F, "visionBytes")) return F.visionBytes(a, io, o.dir, o.rank, o.tp); // its holder's rank
     return 0;
 }
 
@@ -264,4 +270,27 @@ pub fn audio(x: ?*nemotron.audio.Audio) ?api.AudioOffer {
         }
     }.f;
     return .{ .ctx = a, .prepare = prepare, .locator = "<|audio|>", .audio_tokens = a.rows.limit, .max_audios = nemotron.audio.max_clips };
+}
+
+test "weightBytes dispatches visionBytesFor with effective image_tokens and falls back to 5-arg visionBytes" {
+    const Sized = struct {
+        pub const default_image_tokens: u32 = 1024;
+        pub fn visionBytesFor(_: Allocator, _: std.Io, _: []const u8, _: u32, _: u32, tokens: u32) !u64 {
+            return tokens;
+        }
+    };
+    const Legacy = struct {
+        pub fn visionBytes(_: Allocator, _: std.Io, _: []const u8, _: u32, _: u32) !u64 {
+            return 777;
+        }
+    };
+    const base: api.Open = .{ .dir = "", .model_type = "m" };
+    try std.testing.expectEqual(@as(u64, 0), try weightBytes(Sized, std.testing.allocator, std.testing.io, base));
+    var with_def = base;
+    with_def.vision = .{ .image_tokens = 4096, .image_tokens_set = false };
+    try std.testing.expectEqual(@as(u64, 1024), try weightBytes(Sized, std.testing.allocator, std.testing.io, with_def));
+    var with_set = base;
+    with_set.vision = .{ .image_tokens = 512, .image_tokens_set = true };
+    try std.testing.expectEqual(@as(u64, 512), try weightBytes(Sized, std.testing.allocator, std.testing.io, with_set));
+    try std.testing.expectEqual(@as(u64, 777), try weightBytes(Legacy, std.testing.allocator, std.testing.io, with_set));
 }
