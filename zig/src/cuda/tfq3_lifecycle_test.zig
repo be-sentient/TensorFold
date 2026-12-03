@@ -329,6 +329,11 @@ test "CUDA TFQ3: zero-yr fused and tight split-K dispatch, shape/alignment check
         const s: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
         try k.reserve(512 * 1024, K.split_rows * 256 * K.split_k, 0);
         const w: tf.DenseWeight = .{ .words = 0x100, .scales = 0x200, .tables = 0x300, .n = 256, .k = 1024, .bits = 4 };
+        try k.dense(s, w, 0x1000, 1024, 0x2000, 256, K.split_rows, false);
+        try t.expectEqual(@as(usize, 3), Fake.launches);
+        try t.expectEqualSlices(usize, &.{ 1, 11, 2 }, Fake.launched_fns[0..3]);
+        try t.expectEqualSlices(u32, &.{ 64, K.split_k, 64 }, Fake.launched_grid_y[0..3]);
+        Fake.launches = 0;
         try k.dense(s, w, 0x1000, 1024, 0x2000, 256, K.split_rows + 1, false);
         try t.expectEqual(@as(usize, 6), Fake.launches);
         try t.expectEqualSlices(usize, &.{ 1, 11, 2, 1, 11, 2 }, Fake.launched_fns[0..6]);
