@@ -64,7 +64,7 @@ pub fn report(a: Allocator, out: *std.Io.Writer, in: Inputs) !u8 {
     };
     const unified = true; // the host-memory admission: an integrated device's counts are procfs's
     const reserve = budget.reserveBytes(in.reserve_text, mem.total, unified) catch {
-        try out.print("TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size\n", .{ in.reserve_text orelse "", budget.floor(unified).least });
+        try out.print("TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size\n", .{ in.reserve_text orelse "", budget.floor(unified, mem.total).least });
         return 1;
     };
     const limit = budget.limitBytes(in.limit_text) catch {
@@ -112,12 +112,13 @@ pub fn report(a: Allocator, out: *std.Io.Writer, in: Inputs) !u8 {
 /// The environment that would fit the weights, or nothing when no single one can (#281's raise_hint).
 fn hint(out: *std.Io.Writer, in: Inputs, mem: budget.MemInfo, reserve: u64, limit: ?u64) !void {
     const unified = true;
-    const least: u64 = @intFromFloat(budget.floor(unified).least * gib);
+    const f = budget.floor(unified, mem.total);
+    const least: u64 = @intFromFloat(f.least * gib);
     if (mem.available -| least < in.weights) return; // the machine cannot hold them at any reserve
     if (mem.available -| reserve >= in.weights) { // the reserve is fine, so the cap is the only cause
         try out.print("hint: TENSORFOLD_CUDA_MEMORY_LIMIT_GB past {d:.1} would fit the weights (this machine's own grant is {d:.1} GiB)\n", .{ gibf(in.weights +| reserve), gibf(mem.available -| reserve) });
     } else if (limit == null or limit.? >= in.weights) { // a reserve at or under free less the weights fits
-        const r = @max((mem.available -| in.weights) -| budget.floor(unified).at_least, least);
+        const r = @max((mem.available -| in.weights) -| f.at_least, least);
         try out.print("hint: TENSORFOLD_MEMORY_RESERVE_GIB={d:.1} would fit the weights (this machine's memory takes up to {d:.1} GiB of them)\n", .{ gibf(r), gibf(mem.available -| least) });
     }
 }
@@ -289,6 +290,23 @@ test "plan: ram classes floor at 4 GiB and share a tenth above it" {
     const out = try written(a, in);
     try std.testing.expect(std.mem.indexOf(u8, out, "--ram 16 GB class: 12.0 GiB budget") != null);
     try std.testing.expect(std.mem.indexOf(u8, out, "--ram 128 GB class: 115.2 GiB budget") != null);
+}
+
+test "plan: compact unified board (8 GiB) uses 0.5 GiB floor for reserve errors, hints and ram classes" {
+    if (comptime !supported) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+    const g: u64 = GiB;
+    var bad = inputs(3 * g, 8 * g, 6 * g);
+    bad.reserve_text = "0.25";
+    const err_out = try written(a, bad);
+    try std.testing.expect(std.mem.indexOf(u8, err_out, "TENSORFOLD_MEMORY_RESERVE_GIB=0.25: a number of GiB from 0.5 to the memory's size") != null);
+    var tight = inputs(5 * g, 8 * g, 6 * g);
+    tight.ram = &.{ 8, 16 };
+    const tight_out = try written(a, tight);
+    try std.testing.expect(std.mem.indexOf(u8, tight_out, "--ram 8 GB class: 6.0 GiB budget") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tight_out, "hint: TENSORFOLD_MEMORY_RESERVE_GIB=0.5 would fit the weights (this machine's memory takes up to 5.5 GiB of them)") != null);
 }
 
 test "plan: parseArgs takes the model first and the repeatable flags after it" {

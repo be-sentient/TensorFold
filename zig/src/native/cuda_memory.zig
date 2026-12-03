@@ -162,13 +162,25 @@ pub const Pool = struct {
 /// The reserve's default share and floor, and the least GiB a variable may set: unified memory is the OS's too.
 pub const Floor = struct { least: f64, at_least: u64, share: u64 };
 
-pub fn floor(unified: bool) Floor {
-    return if (unified) .{ .least = 2, .at_least = 4 << 30, .share = 10 } else .{ .least = 0.5, .at_least = 1 << 30, .share = 32 };
+/// Unified hosts under 16 GiB (e.g. Jetson Orin Nano 8 GB) reserve a quarter of RAM (min 1 GiB, explicit floor 0.5).
+pub const compact_unified_limit: u64 = 16 * @as(u64, 1 << 30);
+
+pub fn floor(unified: bool, total: u64) Floor {
+    if (!unified) return .{ .least = 0.5, .at_least = 1 << 30, .share = 32 };
+    if (total > 0 and total < compact_unified_limit) return .{ .least = 0.5, .at_least = 1 << 30, .share = 4 };
+    return .{ .least = 2, .at_least = 4 << 30, .share = 10 };
+}
+
+/// Human-readable CUDA reserve rule for `tensorfold device`, sharing the exact threshold with `floor`.
+pub fn budgetRule(total: u64, unified: bool) []const u8 {
+    if (!unified) return "device memory less the CUDA reserve (a 32nd, at least 1 GiB)";
+    if (total > 0 and total < compact_unified_limit) return "system RAM less the CUDA reserve (a quarter, at least 1 GiB); startup grants what is free then";
+    return "system RAM less the CUDA reserve (a tenth, at least 4 GiB); startup grants what is free then";
 }
 
 /// TENSORFOLD_MEMORY_RESERVE_GIB (from the floor's least up to the pool's size), else the floor's share of the pool.
 pub fn reserveBytes(text: ?[]const u8, total: u64, unified: bool) error{Invalid}!u64 {
-    const f = floor(unified);
+    const f = floor(unified, total);
     const t = std.mem.trim(u8, text orelse "", " ");
     if (t.len == 0) return @max(f.at_least, total / f.share);
     const g = std.fmt.parseFloat(f64, t) catch return error.Invalid;
@@ -269,6 +281,26 @@ pub fn boundFree(host_counts: bool, counted: u64, card_free: u64, cached: u64) u
 test "the memory plan: reserve, cap, and admission that fails closed" {
     const g: u64 = 1 << 30;
     try std.testing.expectEqual(4 * g, try reserveBytes(null, 24 * g, true)); // unified: at least 4 GiB
+    try std.testing.expectEqual(4 * g, try reserveBytes(null, 16 * g, true)); // 16 GiB boundary keeps 4 GiB (continuous)
+    try std.testing.expectEqual(4 * g, try reserveBytes(null, 16 * g + 1, true));
+    try std.testing.expectEqual(4 * g, try reserveBytes(null, 0, true)); // unknown total fails safe to 4 GiB floor
+    try std.testing.expectEqual(2 * g, try reserveBytes(null, 8 * g, true)); // compact unified (8 GiB Jetson): a quarter
+    try std.testing.expectEqual(3 * g, try reserveBytes(null, 12 * g, true));
+    try std.testing.expectEqual(g, try reserveBytes(null, g / 2, true)); // tiny total fails closed (room saturates to 0)
+    try std.testing.expectEqual(g / 2, try reserveBytes("0.5", 8 * g, true));
+    try std.testing.expectEqual(g / 2, try reserveBytes("0.5", g / 2, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("0.5", g / 4, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("0.25", 8 * g, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("10", 8 * g, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("nan", 8 * g, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("-1", 8 * g, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("inf", 8 * g, true));
+    try std.testing.expectError(error.Invalid, reserveBytes("0.5", 16 * g, true));
+    try std.testing.expectEqual(g, try reserveBytes(null, 16 * g, false)); // 16 GiB discrete card unchanged
+    try std.testing.expect(std.mem.indexOf(u8, budgetRule(8 * g, true), "a quarter, at least 1 GiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, budgetRule(16 * g, true), "a tenth, at least 4 GiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, budgetRule(0, true), "a tenth, at least 4 GiB") != null);
+    try std.testing.expect(std.mem.indexOf(u8, budgetRule(16 * g, false), "a 32nd, at least 1 GiB") != null);
     try std.testing.expectEqual(12 * g, try reserveBytes("", 120 * g, true)); // a tenth
     try std.testing.expectEqual(3 * g, try reserveBytes("3", 120 * g, true));
     try std.testing.expectError(error.Invalid, reserveBytes("1", 120 * g, true));
@@ -397,7 +429,7 @@ pub fn readPool(a: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, prob
     const reserve_text = @import("sys").environment.rawText("TENSORFOLD_MEMORY_RESERVE_GIB");
     const limit_text = @import("sys").environment.rawText("TENSORFOLD_CUDA_MEMORY_LIMIT_GB");
     const reserve = reserveBytes(reserve_text, available.total, unified) catch {
-        problem.* = try std.fmt.allocPrint(a, "TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size", .{ reserve_text orelse "", floor(unified).least });
+        problem.* = try std.fmt.allocPrint(a, "TENSORFOLD_MEMORY_RESERVE_GIB={s}: a number of GiB from {d} to the memory's size", .{ reserve_text orelse "", floor(unified, available.total).least });
         return null;
     };
     const limit = limitBytes(limit_text) catch {

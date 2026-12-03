@@ -17,6 +17,7 @@ pub const Offer = struct {
     kernel_sms: ?[]const u32 = null,
     /// CUDA's default reserve for a device of `total` bytes (cuda_memory.reserveBytes), in a CUDA build.
     cuda_reserve: ?*const fn (total: u64, unified: bool) u64 = null,
+    cuda_budget_rule: ?*const fn (total: u64, unified: bool) []const u8 = null,
     /// The Metal load limit's share of RAM in percent (metal/residency.zig's share_percent).
     metal_share: u64 = 70,
     /// The reserve kept inside a Metal load limit (memory_policy.margin).
@@ -152,7 +153,12 @@ fn cuda(a: Allocator, m: Machine, o: Offer) !Support {
         .notes = notes.items,
         .budget = memory -| reserve,
         .budget_known = memory > 0,
-        .budget_rule = if (g.unified) "system RAM less the CUDA reserve (a tenth, at least 4 GiB); startup grants what is free then" else "device memory less the CUDA reserve (a 32nd, at least 1 GiB)",
+        .budget_rule = if (o.cuda_budget_rule) |r| r(memory, g.unified) else if (!g.unified)
+            "device memory less the CUDA reserve (a 32nd, at least 1 GiB)"
+        else if (memory > 0 and memory < 16 * @as(u64, 1 << 30))
+            "system RAM less the CUDA reserve (a quarter, at least 1 GiB); startup grants what is free then"
+        else
+            "system RAM less the CUDA reserve (a tenth, at least 4 GiB); startup grants what is free then",
     };
 }
 
