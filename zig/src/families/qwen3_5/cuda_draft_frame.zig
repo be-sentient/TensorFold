@@ -15,6 +15,12 @@ const spans = [2][2]usize{ .{ 0, 98304 }, .{ 248032, 248320 } };
 const span_width = spans[0][1] + spans[1][1] - spans[1][0];
 /// The tail span's 64-row tile: projected from row 248,000, its first 32 columns dropped.
 const tail_tile = spans[1][0] / 64 * 64;
+/// A TFQ3 head's first and tail span row widths, or null when `n` is not DFlash2's vocabulary.
+pub fn tfq3HeadSpan(n: usize, k: usize) ?struct { first: u32, tail_at: u32, tail: u32 } {
+    if (n != spans[1][1] or k % 128 != 0) return null;
+    const tail_at: u32 = @intCast(spans[1][0] / 128 * 128);
+    return .{ .first = @intCast(spans[0][1]), .tail_at = tail_at, .tail = @intCast(spans[1][1] - tail_at) };
+}
 pub const Segment = extern struct { ring: u64, begin: i64, position: i64 };
 pub const segments_at = max_rows * 4;
 pub const words_at = segments_at + max_streams * @sizeOf(Segment);
@@ -402,11 +408,10 @@ fn head(d: anytype, x: u64, logits: u64, rows: usize) !?u64 {
             break :blk .{ .{ .ql = v.first }, .{ .ql = v.tail }, tail_tile };
         },
         .tfq3 => |q| blk: {
-            if (q.n != spans[1][1] or q.k % 128 != 0) return full(d, x, logits, rows);
-            const tfq3_tail_at: u32 = @intCast(spans[1][0] / 128 * 128);
-            const first_w = q.sliceRows(0, @intCast(spans[0][1])) catch return full(d, x, logits, rows);
-            const tail_w = q.sliceRows(tfq3_tail_at, @intCast(spans[1][1] - tfq3_tail_at)) catch return full(d, x, logits, rows);
-            break :blk .{ .{ .tfq3 = first_w }, .{ .tfq3 = tail_w }, tfq3_tail_at };
+            const sp = tfq3HeadSpan(q.n, q.k) orelse return full(d, x, logits, rows);
+            const first_w = q.sliceRows(0, sp.first) catch return full(d, x, logits, rows);
+            const tail_w = q.sliceRows(sp.tail_at, sp.tail) catch return full(d, x, logits, rows);
+            break :blk .{ .{ .tfq3 = first_w }, .{ .tfq3 = tail_w }, sp.tail_at };
         },
         .an, .bf => return full(d, x, logits, rows),
     };

@@ -213,7 +213,7 @@ pub const Kernels = struct {
                 a.add(@as(u32, @intCast(take)));
                 a.add(w.n);
                 a.add(w.k);
-                try launch_.launch(k.wmma_sk8[bi], .{ .grid = .{ .x = w.n / 64, .y = 8, .z = @intCast((take + 15) / 16) }, .block = .{ .x = 128 } }, stream, &a);
+                try launch_.launch(k.wmma_sk8[bi], .{ .grid = .{ .x = w.n / 64, .y = @as(u32, split_k), .z = @intCast((take + 15) / 16) }, .block = .{ .x = 128 } }, stream, &a);
 
                 var b: launch_.Args = .{};
                 b.add(yr);
@@ -223,7 +223,7 @@ pub const Kernels = struct {
                 b.add(@as(u32, @intCast(ldo)));
                 b.add(w.sr_split);
                 b.add(w.row_off);
-                b.add(@as(u32, 8));
+                b.add(@as(u32, split_k));
                 b.add(f32_flag);
                 try launch_.launch(k.fwht_y, .{ .grid = .{ .x = w.n / 128, .y = @intCast(take) }, .block = .{ .x = 32 } }, stream, &b);
             } else {

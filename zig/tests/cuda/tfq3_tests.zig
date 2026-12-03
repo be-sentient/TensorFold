@@ -12,7 +12,7 @@ pub fn run(gpu: Gpu) !void {
     defer stream.deinit();
     var kernels = try tf.Kernels.load(gpu.d);
     defer kernels.unload();
-    try kernels.reserve(512 * 5120, 64 * 34816 * 8, 512 * 2 * 128);
+    try kernels.reserve(512 * 5120, tf.Kernels.split_rows * tf.Kernels.max_split_n * tf.Kernels.split_k, 512 * 2 * 128);
     try @import("tfq3_rounding_tests.zig").run(gpu, &kernels, stream);
     try @import("tfq3_sign_tests.zig").run(gpu, &kernels, stream);
     const table_bytes = data.tables();
@@ -27,8 +27,64 @@ pub fn run(gpu: Gpu) !void {
             try dense(gpu, &kernels, stream, tables.ptr, shape.n, shape.k, bits);
         }
     }
+    try tightReserve(gpu, stream, tables.ptr);
     try @import("tfq3_moe_tests.zig").run(gpu, &kernels, stream, tables.ptr);
-    check.pass("CUDA TFQ3 contract: dense 3/4/5-bit, BF16/FP32, split-K/fused/BM64, mixed MoE, widths 1..512 and chunked 513/1024/1536/4218; five byte-identical repeats", .{});
+    check.pass("CUDA TFQ3 contract: dense 3/4/5-bit, BF16/FP32, split-K/fused/BM64, tight/zero-yr reserve, mixed MoE, widths 1..512 and chunked 513/1024/1536/4218; five byte-identical repeats", .{});
+}
+
+fn tightReserve(gpu: Gpu, stream: cuda.Stream, tables: u64) !void {
+    const K = tf.Kernels;
+    {
+        var fused = try K.load(gpu.d);
+        defer fused.unload();
+        try fused.reserve(512 * 512, 0, 0);
+        try check.expect(fused.yr == null and fused.yr_elems == 0, "TFQ3 zero-yr reserve allocated yr", .{});
+        try checkDenseRows(gpu, &fused, stream, tables, 512, 512, &.{ 1, 64 });
+    }
+    {
+        var split = try K.load(gpu.d);
+        defer split.unload();
+        try split.reserve(512 * 1024, K.split_rows * 256 * K.split_k, 0);
+        try checkDenseRows(gpu, &split, stream, tables, 256, 1024, &.{ 1, K.split_rows, K.split_rows + 1 });
+    }
+    check.pass("TFQ3 tight reserve: zero-yr fused (1, 64) and exact split-K (1, 64, 65) match serial and unload cleanly", .{});
+}
+
+fn checkDenseRows(gpu: Gpu, kernels: *tf.Kernels, stream: cuda.Stream, tables: u64, n: u32, k: u32, row_counts: []const usize) !void {
+    const a = gpu.gpa;
+    const words = try data.words(a, @intCast(fmt.tensorWords(n, k, 4)));
+    defer a.free(words);
+    const scales = try data.scales(a, @intCast(fmt.tensorScales(n, k)));
+    defer a.free(scales);
+    const x = try data.inputs(a, k);
+    defer a.free(x);
+    var dw = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(words));
+    defer dw.free();
+    var ds = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(scales));
+    defer ds.free();
+    var dx = try cuda.DeviceBuffer.fromHost(gpu.d, std.mem.sliceAsBytes(x));
+    defer dx.free();
+    const w: tf.DenseWeight = .{ .words = dw.ptr, .scales = ds.ptr, .tables = tables, .n = n, .k = k, .bits = 4 };
+    var most: usize = 0;
+    for (row_counts) |rows| most = @max(most, rows);
+    var serial = try cuda.DeviceBuffer.alloc(gpu.d, most * n * 2);
+    defer serial.free();
+    var batch = try cuda.DeviceBuffer.alloc(gpu.d, serial.len);
+    defer batch.free();
+    for (0..most) |row| try kernels.dense(stream, w, dx.ptr + row * k * 2, k, serial.ptr + row * n * 2, n, 1, false);
+    try stream.synchronize();
+    const want = try check.download(gpu, serial);
+    defer a.free(want);
+    for (row_counts) |rows| {
+        const used = rows * n * 2;
+        try batch.fill8(0x5a, stream.handle);
+        try kernels.dense(stream, w, dx.ptr, k, batch.ptr, n, rows, false);
+        try stream.synchronize();
+        const got = try a.alloc(u8, used);
+        defer a.free(got);
+        try batch.download(0, got);
+        try check.sameBytes("TFQ3 tight reserve serial parity", got, want[0..used]);
+    }
 }
 
 fn dense(gpu: Gpu, kernels: *tf.Kernels, stream: cuda.Stream, tables: u64, n: u32, k: u32, bits: u8) !void {

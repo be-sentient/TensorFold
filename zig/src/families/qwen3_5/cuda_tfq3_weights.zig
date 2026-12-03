@@ -11,39 +11,55 @@ const Proj = engine.Proj;
 const aligned = engine.aligned;
 const bf16Of = core.bf16_round.bits;
 
-/// Max output width of any TFQ3 projection in `g` that takes split-K=8 (`cuda.tfq3.Kernels.densePlan`).
-pub fn yrCols(g: geometry.Geometry) usize {
-    const splits = cuda.tfq3.Kernels.splits;
-    var cols: usize = 0;
-    if (splits(g.vocab, g.hidden)) cols = @max(cols, g.vocab);
-    // DFlash2's 248,320-vocab draft head slices a 384-row tail view (cuda_draft_frame.zig).
-    if (g.vocab == 248320 and splits(384, g.hidden)) cols = @max(cols, 384);
-    if (g.layers == 0) return cols;
-    if (g.deltas() > 0) {
-        for ([_][2]usize{
-            .{ g.convWidth(), g.hidden },
-            .{ g.valueWidth(), g.hidden },
-            .{ g.hidden, g.valueWidth() },
-        }) |s| if (splits(s[0], s[1])) {
-            cols = @max(cols, s[0]);
-        };
+/// TFQ3 scratch bounds accumulated from the exact projections loaded for a model.
+pub const Scratch = struct {
+    max_k: usize = 0,
+    yr_cols: usize = 0,
+
+    pub fn observe(self: *Scratch, n: usize, k: usize) void {
+        self.max_k = @max(self.max_k, k);
+        if (cuda.tfq3.Kernels.splits(n, k)) self.yr_cols = @max(self.yr_cols, n);
     }
-    if (g.attentions() > 0) {
-        for ([_][2]usize{
-            .{ 2 * g.attnWidth(), g.hidden },
-            .{ g.kv_heads * geometry.head_dim, g.hidden },
-            .{ g.hidden, g.attnWidth() },
-        }) |s| if (splits(s[0], s[1])) {
-            cols = @max(cols, s[0]);
-        };
+
+    pub fn observeHead(self: *Scratch, vocab: usize, hidden: usize) void {
+        self.observe(vocab, hidden);
+        if (@import("cuda_draft_frame.zig").tfq3HeadSpan(vocab, hidden)) |sp| {
+            self.observe(sp.first, hidden);
+            self.observe(sp.tail, hidden);
+        }
     }
-    for ([_][2]usize{
-        .{ g.intermediate, g.hidden },
-        .{ g.hidden, g.intermediate },
-    }) |s| if (splits(s[0], s[1])) {
-        cols = @max(cols, s[0]);
-    };
-    return cols;
+
+    pub fn xrotElems(self: Scratch) usize {
+        return 512 * self.max_k;
+    }
+
+    pub fn yrElems(self: Scratch) usize {
+        const K = cuda.tfq3.Kernels;
+        return K.split_rows * self.yr_cols * K.split_k;
+    }
+};
+
+const Tfq3Slot = enum { head, qkv, z, out, q, k, v, o, gate, up, down };
+
+/// Single inventory of every TFQ3 projection in `g` (`layer == null`: head; else layer `i`).
+fn eachTfq3(g: geometry.Geometry, layer: ?usize, cb: anytype) !void {
+    if (layer) |i| {
+        if (g.linear[i]) {
+            try cb.visit(.qkv, i, "linear_attn.in_proj_qkv", g.convWidth(), g.hidden);
+            try cb.visit(.z, i, "linear_attn.in_proj_z", g.valueWidth(), g.hidden);
+            try cb.visit(.out, i, "linear_attn.out_proj", g.hidden, g.valueWidth());
+        } else {
+            try cb.visit(.q, i, "self_attn.q_proj", 2 * g.attnWidth(), g.hidden);
+            try cb.visit(.k, i, "self_attn.k_proj", g.kv_heads * geometry.head_dim, g.hidden);
+            try cb.visit(.v, i, "self_attn.v_proj", g.kv_heads * geometry.head_dim, g.hidden);
+            try cb.visit(.o, i, "self_attn.o_proj", g.hidden, g.attnWidth());
+        }
+        try cb.visit(.gate, i, "mlp.gate_proj", g.intermediate, g.hidden);
+        try cb.visit(.up, i, "mlp.up_proj", g.intermediate, g.hidden);
+        try cb.visit(.down, i, "mlp.down_proj", g.hidden, g.intermediate);
+    } else {
+        try cb.visit(.head, 0, "lm_head", g.vocab, g.hidden);
+    }
 }
 
 /// TFQ3 dense kernels, uploaded `.tffpw` shard buffers, and BF16 row kernels for residuals.
@@ -52,14 +68,11 @@ pub const Kit = struct {
     store: cuda.tfq3.TfpnStore,
     b16: b16.Kernels,
 
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8, g: geometry.Geometry) !*Kit {
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, dir: []const u8) !*Kit {
         const k = try gpa.create(Kit);
         errdefer gpa.destroy(k);
         k.kernels = try cuda.tfq3.Kernels.load(d);
         errdefer k.kernels.unload();
-        const max_k = @max(g.hidden, @max(g.intermediate, @max(g.convWidth(), @max(g.attnWidth(), g.valueWidth()))));
-        const K = cuda.tfq3.Kernels;
-        try k.kernels.reserve(512 * max_k, K.split_rows * yrCols(g) * K.split_k, 0);
         k.b16 = try b16.Kernels.load(d);
         errdefer k.b16.unload();
         k.store = try cuda.tfq3.TfpnStore.loadDir(gpa, io, d, dir, "");
@@ -78,6 +91,7 @@ const Sink = struct {
     e: *Engine,
     measure: bool,
     at: usize = 0,
+    scratch: Scratch = .{},
 
     fn alloc(s: *Sink, bytes: usize) !u64 {
         if (!s.measure) return s.e.alloc(bytes);
@@ -197,6 +211,7 @@ fn smallProj(s: *Sink, ck: *core.Checkpoint, p: []const u8, mod: []const u8, n: 
 }
 
 fn tfq3Proj(s: *Sink, name: []const u8, n: usize, k: usize) !Proj {
+    s.scratch.observe(n, k);
     if (s.measure) return .{ .tfq3 = .{ .words = 0, .scales = 0, .tables = 0, .n = @intCast(n), .k = @intCast(k), .bits = 4 } };
     const w = try s.e.tfq3.?.store.findChecked(name, n, k);
     return .{ .tfq3 = w };
@@ -242,7 +257,25 @@ fn all(s: *Sink, ck: *core.Checkpoint) !void {
     const m = try detectPrefix(ck);
     const shift = try needsNormShift(ck, m, g.hidden);
     try loadEmbed(s, ck, m);
-    const head = try tfq3Proj(s, "lm_head", g.vocab, g.hidden);
+    var nbuf: [128]u8 = undefined;
+    const Loader = struct {
+        s: *Sink,
+        nbuf: *[128]u8,
+        projs: [std.enums.values(Tfq3Slot).len]Proj = undefined,
+
+        fn visit(self: *@This(), slot: Tfq3Slot, i: usize, suffix: []const u8, n: usize, k: usize) !void {
+            const name = if (slot == .head) suffix else try fmtName(self.nbuf, "layers.{d}.{s}", .{ i, suffix });
+            self.projs[@backingInt(slot)] = try tfq3Proj(self.s, name, n, k);
+            if (slot == .head) self.s.scratch.observeHead(n, k);
+        }
+
+        fn get(self: *const @This(), slot: Tfq3Slot) Proj {
+            return self.projs[@backingInt(slot)];
+        }
+    };
+    var loader: Loader = .{ .s = s, .nbuf = &nbuf };
+    try eachTfq3(g, null, &loader);
+    const head = loader.get(.head);
     const final_norm = try normVec(s, ck, shift, "{s}norm.weight", .{m}, g.hidden);
     if (!s.measure) {
         e.head = head;
@@ -251,19 +284,19 @@ fn all(s: *Sink, ck: *core.Checkpoint) !void {
     const conv = g.convWidth();
     var scratch_layer: engine.Layer = undefined;
     var pbuf: [96]u8 = undefined;
-    var nbuf: [128]u8 = undefined;
     for (0..g.layers) |i| {
         const p = try std.fmt.bufPrint(&pbuf, "{s}layers.{d}.", .{ m, i });
         const l = if (s.measure) &scratch_layer else &e.layers[i];
         l.input_norm = try normVec(s, ck, shift, "{s}input_layernorm.weight", .{p}, g.hidden);
         l.post_norm = try normVec(s, ck, shift, "{s}post_attention_layernorm.weight", .{p}, g.hidden);
+        try eachTfq3(g, i, &loader);
         if (g.linear[i]) {
             l.mixer = .{ .delta = .{
-                .qkv = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.linear_attn.in_proj_qkv", .{i}), conv, g.hidden),
-                .z = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.linear_attn.in_proj_z", .{i}), g.valueWidth(), g.hidden),
+                .qkv = loader.get(.qkv),
+                .z = loader.get(.z),
                 .a = try smallProj(s, ck, p, "linear_attn.in_proj_a", g.v_heads, g.hidden),
                 .b = try smallProj(s, ck, p, "linear_attn.in_proj_b", g.v_heads, g.hidden),
-                .out = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.linear_attn.out_proj", .{i}), g.hidden, g.valueWidth()),
+                .out = loader.get(.out),
                 .conv = try conv1d(s, ck, p, conv),
                 .norm = try normVec(s, ck, false, "{s}linear_attn.norm.weight", .{p}, geometry.dk),
                 .a_log = try f32Vec(s, ck, "{s}linear_attn.A_log", .{p}, g.v_heads),
@@ -271,18 +304,18 @@ fn all(s: *Sink, ck: *core.Checkpoint) !void {
             } };
         } else {
             l.mixer = .{ .attention = .{
-                .q = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.self_attn.q_proj", .{i}), 2 * g.attnWidth(), g.hidden),
-                .k = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.self_attn.k_proj", .{i}), g.kv_heads * geometry.head_dim, g.hidden),
-                .v = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.self_attn.v_proj", .{i}), g.kv_heads * geometry.head_dim, g.hidden),
-                .o = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.self_attn.o_proj", .{i}), g.hidden, g.attnWidth()),
+                .q = loader.get(.q),
+                .k = loader.get(.k),
+                .v = loader.get(.v),
+                .o = loader.get(.o),
                 .q_norm = try normVec(s, ck, shift, "{s}self_attn.q_norm.weight", .{p}, geometry.head_dim),
                 .k_norm = try normVec(s, ck, shift, "{s}self_attn.k_norm.weight", .{p}, geometry.head_dim),
             } };
         }
         l.mlp = .{ .dense = .{
-            .gate = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.mlp.gate_proj", .{i}), g.intermediate, g.hidden),
-            .up = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.mlp.up_proj", .{i}), g.intermediate, g.hidden),
-            .down = try tfq3Proj(s, try fmtName(&nbuf, "layers.{d}.mlp.down_proj", .{i}), g.hidden, g.intermediate),
+            .gate = loader.get(.gate),
+            .up = loader.get(.up),
+            .down = loader.get(.down),
         } };
     }
 }
@@ -316,6 +349,7 @@ pub fn measure(e: *Engine, ck: *core.Checkpoint) !usize {
 pub fn load(e: *Engine, ck: *core.Checkpoint) !void {
     var s: Sink = .{ .e = e, .measure = false };
     try all(&s, ck);
+    try e.tfq3.?.kernels.reserve(s.scratch.xrotElems(), s.scratch.yrElems(), 0);
     try e.stream.synchronize();
 }
 
@@ -339,43 +373,52 @@ fn hybridGeometry(hidden: usize, intermediate: usize, layers: usize, vocab: usiz
     };
 }
 
-fn expectPlan(k: *const cuda.tfq3.Kernels, n: usize, in_k: usize) !void {
-    const K = cuda.tfq3.Kernels;
-    const w: cuda.tfq3.DenseWeight = .{ .words = 0, .scales = 0, .tables = 0, .n = @intCast(n), .k = @intCast(in_k), .bits = 4 };
-    const plan = try k.densePlan(w);
-    const want_split = K.splits(n, in_k);
-    try std.testing.expectEqual(want_split, plan.split);
-    try std.testing.expectEqual(if (want_split) K.split_rows else @as(usize, 512), plan.cap);
+fn observeModel(g: geometry.Geometry) !Scratch {
+    var scratch: Scratch = .{};
+    const Observer = struct {
+        scratch: *Scratch,
+        fn visit(self: *@This(), slot: Tfq3Slot, _: usize, _: []const u8, n: usize, k: usize) !void {
+            if (slot == .head) self.scratch.observeHead(n, k) else self.scratch.observe(n, k);
+        }
+    };
+    var obs: Observer = .{ .scratch = &scratch };
+    try eachTfq3(g, null, &obs);
+    for (0..g.layers) |i| try eachTfq3(g, i, &obs);
+    return scratch;
 }
 
-fn expectDensePlansFit(g: geometry.Geometry) !void {
+fn expectDensePlansFit(g: geometry.Geometry, scratch: Scratch) !void {
     const K = cuda.tfq3.Kernels;
-    const cols = yrCols(g);
-    const max_k = @max(g.hidden, @max(g.intermediate, @max(g.convWidth(), @max(g.attnWidth(), g.valueWidth()))));
-    const yr_elems = K.split_rows * cols * K.split_k;
+    const yr_elems = scratch.yrElems();
     var k: K = undefined;
-    k.xrot_elems = 512 * max_k;
+    k.xrot_elems = scratch.xrotElems();
     k.yr_elems = yr_elems;
     k.yr = if (yr_elems > 0) .{ .d = undefined, .ptr = 1, .len = yr_elems * 4 } else null;
-    try expectPlan(&k, g.vocab, g.hidden);
-    if (g.vocab == 248320) try expectPlan(&k, 384, g.hidden);
-    if (g.layers == 0) return;
-    if (g.deltas() > 0) {
-        try expectPlan(&k, g.convWidth(), g.hidden);
-        try expectPlan(&k, g.valueWidth(), g.hidden);
-        try expectPlan(&k, g.hidden, g.valueWidth());
-    }
-    if (g.attentions() > 0) {
-        try expectPlan(&k, 2 * g.attnWidth(), g.hidden);
-        try expectPlan(&k, g.kv_heads * geometry.head_dim, g.hidden);
-        try expectPlan(&k, g.hidden, g.attnWidth());
-    }
-    try expectPlan(&k, g.intermediate, g.hidden);
-    try expectPlan(&k, g.hidden, g.intermediate);
+    const Checker = struct {
+        k: *const K,
+        fn check(self: *const @This(), n: usize, in_k: usize) !void {
+            const w: cuda.tfq3.DenseWeight = .{ .words = 0, .scales = 0, .tables = 0, .n = @intCast(n), .k = @intCast(in_k), .bits = 4 };
+            const plan = try self.k.densePlan(w);
+            const want_split = K.splits(n, in_k);
+            try std.testing.expectEqual(want_split, plan.split);
+            try std.testing.expectEqual(if (want_split) K.split_rows else @as(usize, 512), plan.cap);
+        }
+        fn visit(self: *const @This(), slot: Tfq3Slot, _: usize, _: []const u8, n: usize, in_k: usize) !void {
+            try self.check(n, in_k);
+            if (slot == .head) if (@import("cuda_draft_frame.zig").tfq3HeadSpan(n, in_k)) |sp| {
+                try self.check(sp.first, in_k);
+                try self.check(sp.tail, in_k);
+            };
+        }
+    };
+    const chk: Checker = .{ .k = &k };
+    try eachTfq3(g, null, &chk);
+    for (0..g.layers) |i| try eachTfq3(g, i, &chk);
 }
 
-test "CUDA TFQ3 host: Qwen3.5 dense split-K scratch right-sizes from geometry" {
+test "Qwen3.5 TFQ3: loaded projection inventory right-sizes split-K scratch and satisfies densePlan" {
     const K = cuda.tfq3.Kernels;
+    const draft_tail: usize = @import("cuda_draft_frame.zig").tfq3HeadSpan(248320, 2048).?.tail;
     var delta_only = hybridGeometry(2048, 4096, 4, 248320, 16, 16, 24, 4);
     delta_only.linear = @splat(true);
     var attn_only = hybridGeometry(2048, 4096, 4, 248320, 16, 48, 8, 2);
@@ -387,20 +430,22 @@ test "CUDA TFQ3 host: Qwen3.5 dense split-K scratch right-sizes from geometry" {
         .{ .g = hybridGeometry(4096, 12288, 32, 248320, 16, 32, 16, 4), .want = 12288 }, // 9B
         .{ .g = hybridGeometry(5120, 17408, 64, 248320, 16, 48, 24, 4), .want = 17408 }, // 27B
         .{ .g = hybridGeometry(1024, 3584, 4, 32768, 16, 16, 8, 2), .want = 32768 }, // small vocab splits lm_head
-        .{ .g = hybridGeometry(512, 512, 4, 248320, 2, 4, 2, 1), .want = 0 }, // no projection takes split-K=8
-        .{ .g = hybridGeometry(2048, 6144, 0, 248320, 16, 16, 8, 2), .want = 384 }, // 0 layers: DFlash tail only
+        .{ .g = hybridGeometry(512, 512, 4, 248320, 2, 4, 2, 1), .want = 0 }, // zero-split reserves 0 bytes for yr
+        .{ .g = hybridGeometry(2048, 6144, 0, 248320, 16, 16, 8, 2), .want = draft_tail }, // 0 layers: DFlash tail
         .{ .g = hybridGeometry(2560, 9216, 0, 248320, 16, 32, 16, 4), .want = 0 }, // 0 layers, k=2560: no split
-        .{ .g = hybridGeometry(1024, 3584, 0, 32768, 16, 16, 8, 2), .want = 32768 }, // 0 layers, small vocab
         .{ .g = delta_only, .want = 6144 }, // delta-only ignores 2 * attnWidth (12288)
         .{ .g = attn_only, .want = 4096 }, // attention-only ignores convWidth (10240)
     };
     for (cases) |c| {
-        try std.testing.expectEqual(c.want, yrCols(c.g));
-        try expectDensePlansFit(c.g);
+        const scratch = try observeModel(c.g);
+        try std.testing.expectEqual(c.want, scratch.yr_cols);
+        try expectDensePlansFit(c.g, scratch);
     }
     const old_bytes: usize = K.split_rows * K.max_split_n * K.split_k * 4;
-    const q4b_bytes: usize = K.split_rows * yrCols(cases[2].g) * K.split_k * 4;
+    const q4b = try observeModel(cases[2].g);
+    const zero_split = try observeModel(cases[6].g);
     try std.testing.expectEqual(@as(usize, 68 << 20), old_bytes);
-    try std.testing.expectEqual(@as(usize, 5 << 20), q4b_bytes);
-    try std.testing.expectEqual(@as(usize, 63 << 20), old_bytes - q4b_bytes);
+    try std.testing.expectEqual(@as(usize, 5 << 20), q4b.yrElems() * 4);
+    try std.testing.expectEqual(@as(usize, 63 << 20), old_bytes - q4b.yrElems() * 4);
+    try std.testing.expectEqual(@as(usize, 0), zero_split.yrElems());
 }

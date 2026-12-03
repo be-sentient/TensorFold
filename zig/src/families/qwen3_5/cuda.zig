@@ -107,12 +107,11 @@ pub const shard = @import("cuda_shard.zig");
 pub const shard_plan = @import("cuda_shard_plan.zig");
 /// The EXL3 tensor checks the loader and the cut-plan runner share.
 pub const exl3_admit = @import("cuda_exl3_admit.zig");
-pub const tfq3_weights = @import("cuda_tfq3_weights.zig");
 
 test {
     _ = shard;
     _ = shard_plan;
-    _ = tfq3_weights;
+    _ = @import("cuda_tfq3_weights.zig");
 }
 
 test "the shard plan's head widths are the kernels'" {

@@ -93,9 +93,10 @@ pub const Modules = struct {
         m.tfq3 = null;
         errdefer if (m.tfq3) |*x| x.unload();
         if (with_tfq3) {
-            var tk = try cuda.tfq3.Kernels.load(d);
+            const Tfq3 = cuda.tfq3.Kernels;
+            var tk = try Tfq3.load(d);
             errdefer tk.unload();
-            try tk.reserve(512 * 16384, 64 * 34816 * 8, 64 * 8 * 2048);
+            try tk.reserve(512 * 16384, Tfq3.split_rows * Tfq3.max_split_n * Tfq3.split_k, 64 * 8 * 2048);
             m.tfq3 = tk;
         }
         m.index = null;
