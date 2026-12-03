@@ -111,6 +111,7 @@ pub const exl3_admit = @import("cuda_exl3_admit.zig");
 test {
     _ = shard;
     _ = shard_plan;
+    _ = @import("cuda_tfq3_weights.zig");
 }
 
 test "the shard plan's head widths are the kernels'" {

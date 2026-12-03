@@ -269,7 +269,7 @@ pub const Engine = struct {
             errdefer e.kit.?.deinit(gpa);
             try x3w.load(e, &ck);
         } else if (g.tfq3) {
-            e.tfq3 = try tfq3w.Kit.init(gpa, io, d, dir, g);
+            e.tfq3 = try tfq3w.Kit.init(gpa, io, d, dir);
             errdefer e.tfq3.?.deinit(gpa);
             try tfq3w.load(e, &ck);
         } else {

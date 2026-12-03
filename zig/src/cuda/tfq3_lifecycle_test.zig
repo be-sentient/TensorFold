@@ -11,6 +11,10 @@ const Fake = struct {
     var next: usize = 0;
     var live: [64]bool = @splat(false);
     var duplicate_frees: usize = 0;
+    var unloads: usize = 0;
+    var launches: usize = 0;
+    var launched_fns: [16]usize = @splat(0);
+    var launched_grid_y: [16]u32 = @splat(0);
     fn alloc(p: *u64, _: usize) callconv(.c) c_int {
         next += 1;
         live[next] = true;
@@ -29,15 +33,33 @@ const Fake = struct {
     fn sync(_: abi.Stream) callconv(.c) c_int {
         return 0;
     }
+    fn moduleUnload(_: abi.Module) callconv(.c) c_int {
+        unloads += 1;
+        return 0;
+    }
+    fn launchKernel(f: abi.Function, _: c_uint, gy: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: c_uint, _: abi.Stream, _: ?[*]?*anyopaque, _: ?[*]?*anyopaque) callconv(.c) c_int {
+        if (launches < launched_fns.len) {
+            launched_fns[launches] = @intFromPtr(f);
+            launched_grid_y[launches] = gy;
+        }
+        launches += 1;
+        return 0;
+    }
     fn driver() Driver {
         next = 0;
         live = @splat(false);
         duplicate_frees = 0;
+        unloads = 0;
+        launches = 0;
+        launched_fns = @splat(0);
+        launched_grid_y = @splat(0);
         var d: Driver = .{ .lib = undefined, .api = undefined };
         d.api.cuMemAlloc_v2 = alloc;
         d.api.cuMemFree_v2 = free;
         d.api.cuMemcpyHtoD_v2 = copy;
         d.api.cuStreamSynchronize = sync;
+        d.api.cuModuleUnload = moduleUnload;
+        d.api.cuLaunchKernel = launchKernel;
         return d;
     }
 };
@@ -252,5 +274,73 @@ test "CUDA TFQ3: reserve rolls all slots back at each allocation failure" {
         try t.expectEqualSlices(u64, &old, &.{ k.xrot.?.ptr, k.yr.?.ptr, k.act_rot.?.ptr });
         try t.expectEqual(before.device, memory.usage(false).device);
         try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
+    }
+}
+
+fn fakeKernels(d: *const Driver) tf.Kernels {
+    const fnAt = struct {
+        fn get(drv: *const Driver, id: usize) @import("module.zig").Function {
+            return .{ .d = drv, .handle = @ptrFromInt(id) };
+        }
+    }.get;
+    return .{
+        .d = d,
+        .mod_dense = .{ .d = d, .handle = @ptrFromInt(0x10) },
+        .mod_moe = .{ .d = d, .handle = @ptrFromInt(0x20) },
+        .fwht_x = fnAt(d, 1),
+        .fwht_y = fnAt(d, 2),
+        .wmma_sk8 = .{ fnAt(d, 10), fnAt(d, 11), fnAt(d, 12) },
+        .wmma_fused = .{ fnAt(d, 20), fnAt(d, 21), fnAt(d, 22) },
+        .wmma_prefill64 = .{ fnAt(d, 30), fnAt(d, 31), fnAt(d, 32) },
+        .moe_gu = fnAt(d, 40),
+        .moe_down = fnAt(d, 41),
+    };
+}
+
+test "CUDA TFQ3: zero-yr fused and tight split-K dispatch, shape/alignment checks and unload" {
+    const K = tf.Kernels;
+    const before = memory.usage(false).device;
+    {
+        var d = Fake.driver();
+        var k = fakeKernels(&d);
+        const s: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
+        try k.reserve(512 * 512, 0, 0);
+        try t.expectEqual(@as(usize, 1), Fake.next);
+        try t.expect(k.yr == null);
+        try t.expectEqual(@as(usize, 0), k.yr_elems);
+        const w: tf.DenseWeight = .{ .words = 0x100, .scales = 0x200, .tables = 0x300, .n = 512, .k = 512, .bits = 4 };
+        try k.dense(s, w, 0x1000, 512, 0x2000, 512, 1, false);
+        try k.dense(s, w, 0x1000, 512, 0x2000, 512, 64, false);
+        try t.expectEqual(@as(usize, 4), Fake.launches);
+        try t.expectEqualSlices(usize, &.{ 1, 21, 1, 31 }, Fake.launched_fns[0..4]);
+        try t.expectError(error.Tfq3Shape, k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 0, .k = 512, .bits = 4 }));
+        try t.expectError(error.Tfq3Shape, k.densePlan(.{ .words = 0, .scales = 0, .tables = 0, .n = 512, .k = 0, .bits = 4 }));
+        try t.expect(!K.splits(128, 1088));
+        try t.expect(!K.splits(192, 1024));
+        try t.expect(K.splits(128, 1024));
+        k.unload();
+        try t.expectEqual(@as(usize, 2), Fake.unloads);
+        try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
+        try t.expectEqual(before, memory.usage(false).device);
+    }
+    {
+        var d = Fake.driver();
+        var k = fakeKernels(&d);
+        const s: @import("stream.zig").Stream = .{ .d = &d, .handle = null };
+        try k.reserve(512 * 1024, K.split_rows * 256 * K.split_k, 0);
+        const w: tf.DenseWeight = .{ .words = 0x100, .scales = 0x200, .tables = 0x300, .n = 256, .k = 1024, .bits = 4 };
+        try k.dense(s, w, 0x1000, 1024, 0x2000, 256, K.split_rows, false);
+        try t.expectEqual(@as(usize, 3), Fake.launches);
+        try t.expectEqualSlices(usize, &.{ 1, 11, 2 }, Fake.launched_fns[0..3]);
+        try t.expectEqualSlices(u32, &.{ 64, K.split_k, 64 }, Fake.launched_grid_y[0..3]);
+        Fake.launches = 0;
+        try k.dense(s, w, 0x1000, 1024, 0x2000, 256, K.split_rows + 1, false);
+        try t.expectEqual(@as(usize, 6), Fake.launches);
+        try t.expectEqualSlices(usize, &.{ 1, 11, 2, 1, 11, 2 }, Fake.launched_fns[0..6]);
+        try t.expectEqualSlices(u32, &.{ 64, K.split_k, 64, 1, K.split_k, 1 }, Fake.launched_grid_y[0..6]);
+        k.unload();
+        try t.expectEqual(@as(usize, 2), Fake.unloads);
+        try t.expectEqual(@as(usize, 0), Fake.duplicate_frees);
+        try t.expectEqual(before, memory.usage(false).device);
     }
 }

@@ -279,10 +279,9 @@ pub fn hostTests(b: *std.Build, draft_ids: *std.Build.Module, build_options: *st
         .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "qwen35", .module = mods.qwen35 } },
     });
     tfq3_host.addImport("flashnext_tfq3", tfq3_loader);
-    b.top_level_steps.get("test-cuda-tfq3-host").?.step.dependOn(&b.addRunArtifact(b.addTest(.{
-        .root_module = tfq3_host,
-        .filters = &.{"CUDA TFQ3 host:"},
-    })).step);
+    const tfq3_step = b.top_level_steps.get("test-cuda-tfq3-host").?;
+    tfq3_step.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = tfq3_host, .filters = &.{"CUDA TFQ3 host:"} })).step);
+    tfq3_step.step.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mods.qwen35, .filters = &.{"Qwen3.5 TFQ3:"} })).step);
     const many_stress = b.createModule(.{ .root_source_file = b.path("zig/tests/cuda/contract_qmmf_many.zig"), .target = host, .optimize = .debug, .link_libc = true, .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = mods.core } } });
     const many_stress_run = b.addRunArtifact(b.addTest(.{ .root_module = many_stress, .filters = &.{"qmmf many stress:"} }));
     many.step.dependOn(&many_stress_run.step);
