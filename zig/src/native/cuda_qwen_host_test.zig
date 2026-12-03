@@ -34,7 +34,7 @@ test "kv safety: Qwen host KV unset preserves dense and MoE plans with pages off
             try t.expectEqual(lanes, got.streams);
             try t.expectEqual(@as(u64, 0), got.extra_device);
             if (on_pages) {
-                const want = (try pages.plan(F, t.allocator, l, 10000, o, 128, &problem, true, true, 0, null)).?;
+                const want = (try pages.plan(F, t.allocator, l, 10000, o, 128, &problem, true, true, 0, null, false)).?;
                 try t.expectEqual(want, got.paged.?);
                 try t.expectEqual(@as(usize, if (lanes == 1) 8 else 78), got.paged.?.pages);
             } else try t.expect(got.paged == null);

@@ -27,7 +27,7 @@ test "cache capacity: 256K context, four streams, 0.3 GiB cannot retain one plan
     const o: api.Open = .{ .dir = "", .model_type = "glm5_next", .context = 262144, .lanes = 4 };
     var minimum: u64 = 384 << 20;
     const loaded = .{ .target = @as(*anyopaque, &minimum) };
-    const kept = pool.kept(Fake, loaded, null, o, 10 << 30, (10 << 30) - bytes, 0, false);
+    const kept = pool.kept(Fake, loaded, null, o, 10 << 30, (10 << 30) - bytes, 0, false, false);
     try t.expectEqual(bytes, kept.copied);
     const before = kept;
     Fake.calls = 0;
@@ -68,9 +68,9 @@ test "KV pool plan: a family's load-set window rows before its build constant, a
             return rows;
         }
     };
-    try t.expectEqual(@as(u64, 8192 + 8), pool.budgetOf(Fixed, l, 88 << 30, o, 8192, false, false, 0, null).window);
-    try t.expectEqual(@as(u64, 8192 + 32), pool.budgetOf(Loaded, l, 88 << 30, o, 8192, false, false, 0, null).window);
+    try t.expectEqual(@as(u64, 8192 + 8), pool.budgetOf(Fixed, l, 88 << 30, o, 8192, false, false, 0, null, false).window);
+    try t.expectEqual(@as(u64, 8192 + 32), pool.budgetOf(Loaded, l, 88 << 30, o, 8192, false, false, 0, null, false).window);
     Loaded.rows = 48;
-    try t.expectEqual(@as(u64, 8192 + 48), pool.budgetOf(Loaded, l, 88 << 30, o, 8192, false, false, 0, null).window);
-    try t.expectEqual(@as(u64, 8192), pool.budgetOf(struct {}, l, 88 << 30, o, 8192, false, false, 0, null).window);
+    try t.expectEqual(@as(u64, 8192 + 48), pool.budgetOf(Loaded, l, 88 << 30, o, 8192, false, false, 0, null, false).window);
+    try t.expectEqual(@as(u64, 8192), pool.budgetOf(struct {}, l, 88 << 30, o, 8192, false, false, 0, null, false).window);
 }

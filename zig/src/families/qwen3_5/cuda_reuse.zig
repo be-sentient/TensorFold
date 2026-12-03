@@ -47,6 +47,7 @@ pub const Target = struct {
     e: *Engine,
     caches: *std.AutoHashMapUnmanaged(*lanes.Stream, *Cache),
     seen: *std.AutoHashMapUnmanaged(*lanes.Stream, []Seen),
+    capacity: usize = 0, // stream context window (0: unset in fixtures, uses the full probe)
     ctx: ?*const cuda.Context = null, // --learn-conversations: made current where the disk tier allocates copies
     device: bool = false, // an integrated GPU: saves go to device memory, unless the disk tier reads them (ctx)
     spares: spares.Spares = .{}, // freed host copies, for the next save or recall of their size

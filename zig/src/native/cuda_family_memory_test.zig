@@ -297,3 +297,54 @@ test "compact unified Linux board (8 GiB Jetson): quarter default reserve and 0.
     try t.expect((try poolFor(false, Fake, arena.allocator(), t.io, &ctx, &problem)) == null);
     try t.expect(std.mem.indexOf(u8, problem, "from 0.5 to the memory's size") != null);
 }
+
+test "CUDA cache default: compact unified hosts (<16 GiB) leave half the remaining room for OS headroom instead of 100%" {
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    const mem = @import("cuda_memory.zig");
+    const kv_pages = @import("cuda_kv_pool.zig");
+    const kv_pool = @import("core").kv_pool;
+
+    // 8 GiB Jetson Orin unified host: room = 2 GiB, streams = 512 MiB -> left = 1.5 GiB -> cache = 768 MiB (50%).
+    try t.expect(mem.isCompactUnified(true, 8 * GiB));
+    try t.expectEqual(@as(u64, 0), mem.cacheFloor(8 * GiB, true, 8 * GiB));
+    try t.expectEqual(@as(u64, 768 * MiB), mem.hostCacheBudgetFor(null, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
+    try t.expectEqual(@as(u64, 768 * MiB), mem.cacheBytesFor(null, 2 * GiB, 512 * MiB, true, 8 * GiB));
+
+    // 12 GiB unified host (<16 GiB): room = 4 GiB, streams = 1 GiB -> left = 3 GiB -> cache = 1.5 GiB (50%).
+    try t.expect(mem.isCompactUnified(true, 12 * GiB));
+    try t.expectEqual(@as(u64, 1536 * MiB), mem.hostCacheBudgetFor(null, 12 * GiB, 6 * GiB, 4 * GiB, 1 * GiB, true));
+    try t.expectEqual(@as(u64, 1536 * MiB), mem.cacheBytesFor(null, 4 * GiB, 1 * GiB, true, 12 * GiB));
+
+    // Explicit --prompt-cache-gib still works unchanged on 8 GiB unified hosts.
+    try t.expectEqual(@as(u64, 0), mem.hostCacheBudgetFor(0, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
+    try t.expectEqual(@as(u64, 1 * GiB), mem.hostCacheBudgetFor(1, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
+    try t.expectEqual(@as(u64, 1 * GiB), mem.cacheBytesFor(1, 2 * GiB, 512 * MiB, true, 8 * GiB));
+
+    // Boundary 16 GiB unified and larger (32 GiB / 96 GiB) preserve the historical 8 GiB / 16 GiB floors.
+    try t.expect(!mem.isCompactUnified(true, 16 * GiB));
+    try t.expect(!mem.isCompactUnified(true, 32 * GiB));
+    try t.expectEqual(@as(u64, 8 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 16 * GiB, 6 * GiB, true));
+    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 8 * GiB, 4 * GiB, true));
+    try t.expectEqual(@as(u64, 10 * GiB), mem.cacheBytesFor(null, 18 * GiB, 8 * GiB, true, 32 * GiB));
+    try t.expectEqual(@as(u64, 20 * GiB), mem.hostCacheBudgetFor(null, 96 * GiB, 96 * GiB, 88 * GiB, 48 * GiB, true));
+
+    // Discrete GPUs (unified = false) keep existing behavior even with 8 GiB or 12 GiB VRAM.
+    try t.expect(!mem.isCompactUnified(false, 8 * GiB));
+    try t.expect(!mem.isCompactUnified(false, 12 * GiB));
+    try t.expectEqual(@as(u64, 4 * GiB), mem.hostCacheBudgetFor(null, 8 * GiB, 8 * GiB, 8 * GiB, 2 * GiB, false));
+    try t.expectEqual(@as(u64, 6 * GiB), mem.cacheBytesFor(null, 8 * GiB, 2 * GiB, false, 8 * GiB));
+
+    // Device-side KV pool planning & kept() also respect compact unified (left / 2 instead of 100% of left).
+    const Copies = struct {
+        pub const snap_save = 1;
+    };
+    const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1 << 20, .page_tokens = 1, .snap_bytes = 0 };
+    const o: @import("engine_api").Open = .{ .dir = "", .model_type = "g", .lanes = 2 };
+    const compact_b = kv_pages.budgetOf(Copies, l, 4 * GiB, o, 1024, false, true, 0, null, true);
+    const regular_b = kv_pages.budgetOf(Copies, l, 4 * GiB, o, 1024, false, true, 0, null, false);
+    try t.expectEqual(@as(u64, 1 * GiB), compact_b.cache); // 4 GiB - 2 GiB windows = 2 GiB left -> half = 1 GiB
+    try t.expectEqual(@as(u64, 2 * GiB), regular_b.cache); // regular floor takes 100% of the 2 GiB left
+    try t.expectEqual(@as(u64, 1 * GiB), kv_pages.kept(Copies, .{}, null, o, 3 * GiB, 1 * GiB, 0, false, true).copied);
+    try t.expectEqual(@as(u64, 2 * GiB), kv_pages.kept(Copies, .{}, null, o, 3 * GiB, 1 * GiB, 0, false, false).copied);
+}

@@ -139,6 +139,7 @@ const M = struct {
         t.d = d;
         t.s = .{ .d = d, .handle = encoder };
         t.c = .{ .hidden = 64, .heads = 1, .depth = 1, .intermediate = 64, .out_hidden = 2560, .image_token = 50, .video_token = 51, .vision_start = 52, .vision_end = 53 };
+        t.max_patches = v.max_patches;
         t.scratch = 0x100000;
         t.blocks = std.mem.zeroes(@TypeOf(t.blocks));
         inline for (@typeInfo(@TypeOf(t.f)).@"struct".field_names) |name| @field(t.f, name) = .{ .d = d, .handle = null };
@@ -329,4 +330,78 @@ test "a resumed prompt sends only the images past its resume through the tower, 
     try t_.expectEqualSlices(i32, a.plan.src, b.plan.src);
     try t_.expectEqualSlices(i32, a.plan.pos, b.plan.pos);
     try t_.expectEqual(a.plan.delta, b.plan.delta);
+}
+
+test "vision patchCapacity derives scratch size from image/video tokens and clamps at max_patches" {
+    const t_ = std.testing;
+    // Qwen3.5-4B vision tower geometry: hidden=1024, heads=16, depth=24, intermediate=4096, out_hidden=2560.
+    const q4b: v.Config = .{ .hidden = 1024, .heads = 16, .depth = 24, .intermediate = 4096, .out_hidden = 2560, .image_token = 50, .video_token = 51, .vision_start = 52, .vision_end = 53 };
+    const full = v.Tower.scratchBytes(q4b, v.max_patches);
+    try t_.expectEqual(@as(usize, 688_525_312), full); // 656.63 MiB at 16384 patches
+
+    const cap512 = v.patchCapacity(v.Limits{ .image_tokens = 512, .max_images = 4 });
+    const cap576 = v.patchCapacity(v.Limits{ .image_tokens = 576, .max_images = 4 });
+    const cap1024 = v.patchCapacity(v.Limits{ .image_tokens = 1024, .max_images = 4 });
+    try t_.expectEqual(@as(usize, 2048), cap512);
+    try t_.expectEqual(@as(usize, 2304), cap576);
+    try t_.expectEqual(@as(usize, 4096), cap1024);
+
+    const bytes512 = v.Tower.scratchBytes(q4b, cap512);
+    const bytes576 = v.Tower.scratchBytes(q4b, cap576);
+    const bytes1024 = v.Tower.scratchBytes(q4b, cap1024);
+    try t_.expectEqual(@as(usize, 115_429_376), bytes512); // 110.08 MiB, saving 546.55 MiB
+    try t_.expectEqual(@as(usize, 125_663_232), bytes576); // 119.84 MiB, saving 536.79 MiB
+    try t_.expectEqual(@as(usize, 197_300_224), bytes1024); // 188.16 MiB, saving 468.47 MiB
+    try t_.expectEqual(@as(usize, 573_095_936), full - bytes512);
+    try t_.expectEqual(@as(usize, 562_862_080), full - bytes576);
+    try t_.expectEqual(@as(usize, 491_225_088), full - bytes1024);
+
+    // Zero defaults safely to max_patches; oversized and saturating limits clamp to max_patches.
+    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = 0, .max_images = 4 }));
+    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = 4096, .max_images = 4 }));
+    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = 8192, .max_images = 4 }));
+    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(v.Limits{ .image_tokens = std.math.maxInt(u32), .max_images = 4 }));
+
+    // When a limits struct includes video_tokens larger than image_tokens, the larger budget wins.
+    const VideoLimits = struct { image_tokens: u32, video_tokens: u32, max_images: u32 };
+    try t_.expectEqual(@as(usize, 4096), v.patchCapacity(VideoLimits{ .image_tokens = 512, .video_tokens = 1024, .max_images = 4 }));
+    try t_.expectEqual(@as(usize, 4096), v.patchCapacity(VideoLimits{ .image_tokens = 1024, .video_tokens = 512, .max_images = 4 }));
+    try t_.expectEqual(@as(usize, v.max_patches), v.patchCapacity(VideoLimits{ .image_tokens = 512, .video_tokens = 16384, .max_images = 4 }));
+}
+
+test "Tower.encodeWith respects right-sized t.max_patches workspace bounds and rejects oversized grids" {
+    const t_ = std.testing;
+    var d: cuda.Driver = undefined;
+    var t: v.Tower = undefined;
+    M.setup(&d, &t);
+    t.max_patches = 8; // 2 visual tokens (e.g. one 2x4 grid)
+    const scratch_end = t.scratch + v.Tower.scratchBytes(t.c, t.max_patches);
+    const BoundsMM = struct {
+        lib: *const cuda.cublaslt.Library,
+        var calls: usize = 0;
+        var last_end: u64 = 0;
+        var min_ws: usize = std.math.maxInt(usize);
+        pub fn run(_: *@This(), _: usize, _: usize, _: usize, _: u64, _: u64, _: u64, ws: u64, ws_len: usize, _: cuda.Stream) !void {
+            calls += 1;
+            last_end = ws + ws_len;
+            min_ws = @min(min_ws, ws_len);
+        }
+        pub fn deinit(_: *@This()) void {}
+    };
+    BoundsMM.calls = 0;
+    BoundsMM.last_end = 0;
+    BoundsMM.min_ws = std.math.maxInt(usize);
+    const ok_px = try t_.allocator.alloc(f32, 8 * v.patch_width);
+    defer t_.allocator.free(ok_px);
+    @memset(ok_px, 0.25);
+    try t.encodeWith(ok_px, &.{.{ .h = 2, .w = 4 }}, 0x900000, BoundsMM);
+    try t_.expect(BoundsMM.calls > 0);
+    try t_.expectEqual(scratch_end, BoundsMM.last_end);
+    try t_.expect(BoundsMM.min_ws >= 32 << 20);
+    const copies_before = M.copies;
+    const big_px = try t_.allocator.alloc(f32, 16 * v.patch_width);
+    defer t_.allocator.free(big_px);
+    @memset(big_px, 0.25);
+    try t_.expectError(error.BadImagePatches, t.encodeWith(big_px, &.{.{ .h = 4, .w = 4 }}, 0x900000, BoundsMM));
+    try t_.expectEqual(copies_before, M.copies); // rejected before touching GPU scratch
 }

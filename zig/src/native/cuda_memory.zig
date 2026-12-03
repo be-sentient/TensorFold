@@ -94,7 +94,7 @@ pub fn hostCacheBytes(a: std.mem.Allocator, io: std.Io, asked: ?f64, room: u64, 
         const zones = procText(a, io, "/proc/zoneinfo");
         break :blk counting(meminfo(text) orelse return 0, zones);
     };
-    return hostCacheBudget(asked, m.available, room, streams, unified);
+    return hostCacheBudgetFor(asked, m.total, m.available, room, streams, unified);
 }
 
 /// Half the remaining room, with the old default as a floor, never beyond the room.
@@ -102,14 +102,24 @@ pub fn automaticCache(room: u64, minimum: u64) u64 {
     return @min(room, @max(minimum, room / 2));
 }
 
-/// Unified caches scale after streams; discrete cards retain the 8 GiB host default unless explicitly sized.
-pub fn hostCacheBudget(asked: ?f64, available: u64, room: u64, streams: u64, unified: bool) u64 {
+/// Automatic cache floor: 0 on compact unified hosts (<16 GiB RAM) so half the remaining room stays free.
+pub fn cacheFloor(minimum: u64, unified: bool, total: u64) u64 {
+    return if (isCompactUnified(unified, total)) 0 else minimum;
+}
+
+/// Unified caches scale after streams (0 floor under 16 GiB RAM); discrete cards keep the 8 GiB default.
+pub fn hostCacheBudgetFor(asked: ?f64, total: u64, available: u64, room: u64, streams: u64, unified: bool) u64 {
     const left = if (unified) @min(available -| streams, room -| streams) else available;
     if (asked) |g| {
         const want = if (g > 0) std.math.lossyCast(u64, g * (1 << 30)) else 0;
         return @min(want, available / 2);
     }
-    return if (unified) automaticCache(left, 8 << 30) else @min(8 << 30, available / 2);
+    return if (unified) automaticCache(left, cacheFloor(8 << 30, unified, total)) else @min(8 << 30, available / 2);
+}
+
+/// Unified caches scale after streams; discrete cards retain the 8 GiB host default unless explicitly sized.
+pub fn hostCacheBudget(asked: ?f64, available: u64, room: u64, streams: u64, unified: bool) u64 {
+    return hostCacheBudgetFor(asked, 0, available, room, streams, unified);
 }
 
 /// What GlobalMemoryStatusEx says about physical memory, in bytes (Windows; null where the call fails).
@@ -157,6 +167,11 @@ pub const Pool = struct {
         const left = p.free -| p.reserve;
         return if (p.limit) |cap| @min(left, cap -| held) else left;
     }
+
+    /// Whether this pool is a compact unified host (<16 GiB total RAM).
+    pub fn compactUnified(p: Pool) bool {
+        return isCompactUnified(p.unified, p.total);
+    }
 };
 
 /// The reserve's default share and floor, and the least GiB a variable may set: unified memory is the OS's too.
@@ -165,16 +180,21 @@ pub const Floor = struct { least: f64, at_least: u64, share: u64 };
 /// Unified hosts under 16 GiB (e.g. Jetson Orin Nano 8 GB) reserve a quarter of RAM (min 1 GiB, explicit floor 0.5).
 pub const compact_unified_limit: u64 = 16 * @as(u64, 1 << 30);
 
+/// Whether a unified host has known total RAM below `compact_unified_limit` (16 GiB).
+pub fn isCompactUnified(unified: bool, total: u64) bool {
+    return unified and total > 0 and total < compact_unified_limit;
+}
+
 pub fn floor(unified: bool, total: u64) Floor {
     if (!unified) return .{ .least = 0.5, .at_least = 1 << 30, .share = 32 };
-    if (total > 0 and total < compact_unified_limit) return .{ .least = 0.5, .at_least = 1 << 30, .share = 4 };
+    if (isCompactUnified(unified, total)) return .{ .least = 0.5, .at_least = 1 << 30, .share = 4 };
     return .{ .least = 2, .at_least = 4 << 30, .share = 10 };
 }
 
 /// Human-readable CUDA reserve rule for `tensorfold device`, sharing the exact threshold with `floor`.
 pub fn budgetRule(total: u64, unified: bool) []const u8 {
     if (!unified) return "device memory less the CUDA reserve (a 32nd, at least 1 GiB)";
-    if (total > 0 and total < compact_unified_limit) return "system RAM less the CUDA reserve (a quarter, at least 1 GiB); startup grants what is free then";
+    if (isCompactUnified(unified, total)) return "system RAM less the CUDA reserve (a quarter, at least 1 GiB); startup grants what is free then";
     return "system RAM less the CUDA reserve (a tenth, at least 4 GiB); startup grants what is free then";
 }
 
@@ -218,12 +238,22 @@ pub fn growRoom(room: u64, grows: bool) u64 {
     return if (grows) room else 0;
 }
 
-/// Device cache after the streams: an explicit budget, else half the room with the old 16 GiB floor.
-pub fn cacheBytes(asked: ?f64, room: u64, streams: u64) u64 {
+/// Device cache after the streams: explicit, else half the room with `floor_bytes` as floor.
+pub fn cacheBytesWithFloor(asked: ?f64, room: u64, streams: u64, floor_bytes: u64) u64 {
     const left = room -| streams;
     if (asked) |g| return @min(left, if (g > 0) std.math.lossyCast(u64, g * gib) else 0);
     // A sentinel asks for the historical floor while placement has not counted streams yet.
-    return if (room == std.math.maxInt(u64)) @min(left, 16 << 30) else automaticCache(left, 16 << 30);
+    return if (room == std.math.maxInt(u64)) @min(left, floor_bytes) else automaticCache(left, floor_bytes);
+}
+
+/// Device cache after the streams: explicit, else half the room with a 16 GiB floor (0 on <16 GiB unified).
+pub fn cacheBytesFor(asked: ?f64, room: u64, streams: u64, unified: bool, total: u64) u64 {
+    return cacheBytesWithFloor(asked, room, streams, cacheFloor(16 << 30, unified, total));
+}
+
+/// Device cache after the streams: an explicit budget, else half the room with the old 16 GiB floor.
+pub fn cacheBytes(asked: ?f64, room: u64, streams: u64) u64 {
+    return cacheBytesWithFloor(asked, room, streams, 16 << 30);
 }
 
 /// Rows past a stream's window its pages hold: the width a family's load set (`windowRows()`), else `window_rows`.
@@ -544,4 +574,16 @@ test "CUDA cache default on discrete CUDA keeps eight GiB of host snapshots on a
     try std.testing.expectEqual(@as(u64, 4 * GiB), hostCacheBudget(null, 8 * GiB, 88 * GiB, 56 * GiB, false));
     try std.testing.expectEqual(@as(u64, 32 * GiB), hostCacheBudget(32, 700 * GiB, 88 * GiB, 56 * GiB, false));
     try std.testing.expectEqual(@as(u64, 0), hostCacheBudget(0, 700 * GiB, 88 * GiB, 56 * GiB, false));
+}
+
+test "CUDA cache default on compact unified (<16 GiB) takes half the remaining room instead of all of it" {
+    const GiB: u64 = 1 << 30;
+    const MiB: u64 = 1 << 20;
+    try std.testing.expectEqual(@as(u64, 768 * MiB), hostCacheBudgetFor(null, 8 * GiB, 4 * GiB, 2 * GiB, 512 * MiB, true));
+    try std.testing.expectEqual(@as(u64, 768 * MiB), cacheBytesFor(null, 2 * GiB, 512 * MiB, true, 8 * GiB));
+    try std.testing.expectEqual(@as(u64, 1536 * MiB), hostCacheBudgetFor(null, 12 * GiB, 6 * GiB, 4 * GiB, 1 * GiB, true));
+    try std.testing.expectEqual(@as(u64, 1536 * MiB), cacheBytesFor(null, 4 * GiB, 1 * GiB, true, 12 * GiB));
+    try std.testing.expectEqual(@as(u64, 4 * GiB), hostCacheBudgetFor(null, 16 * GiB, 16 * GiB, 8 * GiB, 4 * GiB, true));
+    try std.testing.expectEqual(@as(u64, 10 * GiB), cacheBytesFor(null, 18 * GiB, 8 * GiB, true, 32 * GiB));
+    try std.testing.expectEqual(@as(u64, 6 * GiB), cacheBytesFor(null, 8 * GiB, 2 * GiB, false, 8 * GiB));
 }
