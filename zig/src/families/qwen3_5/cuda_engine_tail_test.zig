@@ -52,6 +52,7 @@ const Engine = struct {
     tables: cuda.DeviceBuffer = undefined,
     staged: cuda.HostBuffer = undefined,
     host_logits: cuda.HostBuffer = undefined,
+    host_logits_rows: usize = 0,
     pub fn scratch(_: *@This(), _: enum { allocate }) !usize {
         return 0;
     }
@@ -93,6 +94,7 @@ test "EXL3 late init: table pinned logits wait and warm failures release every r
         if (released == 0) k.deinit(t.allocator);
         try t.expectEqual(@as(usize, 0), Fake.device);
         try t.expectEqual(@as(usize, 0), Fake.host);
+        try t.expectEqual(@as(usize, 0), e.host_logits_rows);
         try t.expectEqual(@as(usize, 3), released);
     }
 }

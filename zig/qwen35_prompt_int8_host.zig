@@ -15,19 +15,24 @@ const Trace = struct {
     var sizes: [600][5]c_int = undefined;
     var allocations: usize = 0;
     var frees: usize = 0;
+    var last_alloc_bytes: usize = 0;
     var fail = false;
+    var fail_after: ?usize = null;
     var exceptional: u32 = 0;
     fn reset() void {
         count = 0;
         allocations = 0;
         frees = 0;
+        last_alloc_bytes = 0;
         fail = false;
+        fail_after = null;
         exceptional = 0;
     }
-    fn alloc(out: *cuda.abi.DevicePtr, _: usize) callconv(.c) cuda.abi.Result {
+    fn alloc(out: *cuda.abi.DevicePtr, len: usize) callconv(.c) cuda.abi.Result {
         allocations += 1;
-        if (fail) return cuda.abi.error_not_ready;
-        out.* = 0x900000;
+        if (fail or (fail_after != null and allocations > fail_after.?)) return cuda.abi.error_not_ready;
+        last_alloc_bytes = len;
+        out.* = 0x900000 + allocations * 0x1000;
         return 0;
     }
     fn free(_: cuda.abi.DevicePtr) callconv(.c) cuda.abi.Result {
@@ -262,4 +267,78 @@ test "prompt int8: large GDN groups retain four separate quantized projections" 
         try e.projectMany(&ls, 0x10000, 0x20000, &.{ 0x30000, 0x40000, 0x50000, 0x60000 }, rows, true, 0, false, true);
         try T.expectEqualSlices(usize, &.{ 8, 9, 8, 9, 8, 9, 8, 9 }, Trace.ids[0..Trace.count]);
     }
+}
+
+fn layerWith(proj: q.engine.Proj, delta_mixer: bool, moe_mlp: bool) q.engine.Layer {
+    return .{
+        .input_norm = 0,
+        .post_norm = 0,
+        .mlp = if (moe_mlp) .{ .moe = .{ .router = 0, .experts = undefined } } else .{ .dense = .{ .gate = proj, .up = proj, .down = proj } },
+        .mixer = if (delta_mixer)
+            .{ .delta = .{ .qkv = proj, .z = proj, .a = proj, .b = proj, .out = proj, .conv = 0, .norm = 0, .a_log = 0, .dt_bias = 0 } }
+        else
+            .{ .attention = .{ .q = proj, .k = proj, .v = proj, .o = proj, .q_norm = 0, .k_norm = 0 } },
+    };
+}
+
+test "prompt int8: non-.a4 checkpoints skip W4A8 scratch allocation and .a4 checkpoints allocate exact workspace" {
+    var d: cuda.Driver = undefined;
+    var e = engine(&d);
+    // Qwen3.5-4B widths: k = max(9216, 4096, 4096, 2560) = 9216 -> 40.50 MiB at 4K, 20.25 MiB at 2K.
+    e.g = .{ .hidden = 2560, .intermediate = 9216, .layers = 2, .vocab = 248320, .k_heads = 16, .v_heads = 32, .q_heads = 16, .kv_heads = 4, .eps = 1e-6, .tied = false, .context = 262144, .linear = @splat(true) };
+    e.g.linear[1] = false;
+    e.scratch_rows = 4096;
+
+    const p_a4: q.engine.Proj = .{ .a4 = weight };
+    const p_an: q.engine.Proj = .{ .an = .{ .w = 1, .s = 2, .b = 3, .n = 64, .k = 256, .npad = 64, .bits = 3 } };
+    const p_x3: q.engine.Proj = .{ .x3 = undefined };
+    const p_tfq3: q.engine.Proj = .{ .tfq3 = undefined };
+    const p_bf: q.engine.Proj = .{ .bf = .{ .w = 1, .n = 64, .k = 256 } };
+    const p_ql: q.engine.Proj = .{ .ql = undefined };
+
+    // Every non-.a4 checkpoint skips W4A8 scratch completely (even if lm_head is .a4, since head is never prompted).
+    e.head = p_a4;
+    for ([_]q.engine.Proj{ p_an, p_x3, p_tfq3, p_bf, p_ql }) |proj| {
+        var layers = [_]q.engine.Layer{ layerWith(proj, true, false), layerWith(proj, false, false) };
+        e.layers = &layers;
+        Trace.reset();
+        try T.expect(!try q.prompt_int8.enableForLoaded(&e));
+        try T.expectEqual(@as(usize, 0), Trace.allocations);
+        try T.expect(!e.int8.on and e.int8.buf == null and e.int8.flag == null and e.int8.capacity == 0);
+        e.int8.deinit();
+        try T.expectEqual(@as(usize, 0), Trace.frees);
+    }
+
+    // MoE with non-.a4 mixers skips; MoE with .a4 mixer enables.
+    var moe_an = [_]q.engine.Layer{ layerWith(p_an, true, true), layerWith(p_an, false, true) };
+    e.layers = &moe_an;
+    Trace.reset();
+    try T.expect(!try q.prompt_int8.enableForLoaded(&e));
+    try T.expectEqual(@as(usize, 0), Trace.allocations);
+
+    // Mixed checkpoint with a single .a4 layer projection enables and reserves exact 40.50 MiB at 4K / 20.25 MiB at 2K.
+    var mixed = [_]q.engine.Layer{ layerWith(p_an, true, false), layerWith(p_an, false, false) };
+    mixed[1].mlp.dense.down = p_a4;
+    e.layers = &mixed;
+    for ([_]struct { rows: usize, bytes: usize }{
+        .{ .rows = 4096, .bytes = 42_467_328 }, // 40.50 MiB
+        .{ .rows = 2048, .bytes = 21_233_664 }, // 20.25 MiB
+    }) |tc| {
+        e.scratch_rows = tc.rows;
+        Trace.reset();
+        try T.expect(try q.prompt_int8.enableForLoaded(&e));
+        try T.expectEqual(@as(usize, 2), Trace.allocations); // 4-byte flag + W4A8 scratch
+        try T.expectEqual(tc.bytes, Trace.last_alloc_bytes);
+        try T.expect(e.int8.on and e.int8.buf != null and e.int8.flag != null and e.int8.capacity == tc.rows);
+        e.int8.deinit();
+        try T.expectEqual(@as(usize, 2), Trace.frees);
+        try T.expect(!e.int8.on and e.int8.buf == null and e.int8.flag == null and e.int8.capacity == 0);
+    }
+
+    // Workspace alloc failure after flag alloc rolls back flag cleanly with zero leaks.
+    Trace.reset();
+    Trace.fail_after = 1;
+    try T.expectError(error.ScratchGrowFailed, q.prompt_int8.enableForLoaded(&e));
+    try T.expectEqual(@as(usize, 1), Trace.frees);
+    try T.expect(!e.int8.on and e.int8.buf == null and e.int8.flag == null and e.int8.capacity == 0);
 }

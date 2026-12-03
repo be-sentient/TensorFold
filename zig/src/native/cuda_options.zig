@@ -10,6 +10,7 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
     if (@hasField(F.Options, "lanes")) opts.lanes = o.lanes;
     if (@hasField(F.Options, "lanes_fixed")) opts.lanes_fixed = o.lanes_fixed;
     if (@hasField(F.Options, "one_stream")) opts.one_stream = o.lanes == 1;
+    if (@hasField(F.Options, "recall")) opts.recall = o.recall;
     if (@hasField(F.Options, "rank")) {
         opts.tp = @intCast(o.tp);
         opts.rank = @intCast(o.rank);
@@ -79,6 +80,18 @@ test "native family options forward lane counts and fixedness only when declared
     try std.testing.expectEqual(@as(u32, 7), counted.lanes);
     try std.testing.expectEqual(@as(u32, 7), fixed.lanes);
     try std.testing.expect(fixed.lanes_fixed);
+}
+
+test "native family options forward one_stream and recall without declaring lanes" {
+    const F = struct {
+        pub const Options = struct { one_stream: bool = false, recall: bool = false };
+    };
+    var why: []const u8 = "";
+    var opts: F.Options = .{};
+    try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 1, .recall = true }, &opts, &why));
+    try std.testing.expect(opts.one_stream and opts.recall);
+    try std.testing.expect(set(F, .{ .dir = "d", .model_type = "qwen3_5", .lanes = 8, .recall = false }, &opts, &why));
+    try std.testing.expect(!opts.one_stream and !opts.recall);
 }
 
 test "prompt precision: family options receive both explicit int8 and default bf16" {

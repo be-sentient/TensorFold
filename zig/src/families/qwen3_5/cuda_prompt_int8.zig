@@ -3,6 +3,57 @@ const std = @import("std");
 const cuda = @import("cuda");
 const max_rows = @import("cuda_round.zig").max_rows;
 const scratch_memory = @import("cuda_scratch.zig");
+const layers_mod = @import("cuda_layers.zig");
+const geometry_mod = @import("cuda_geometry.zig");
+
+/// Whether any loaded layer projection runs through W4A8 INT8 prompt matmuls (`.a4` only; `head` is never prompted).
+pub fn hasAffine4Layers(layers: []const layers_mod.Layer) bool {
+    for (layers) |l| {
+        switch (l.mixer) {
+            .delta => |m| if (m.qkv == .a4 or m.z == .a4 or m.a == .a4 or m.b == .a4 or m.out == .a4) return true,
+            .attention => |m| if (m.q == .a4 or m.k == .a4 or m.v == .a4 or m.o == .a4) return true,
+        }
+        switch (l.mlp) {
+            .dense => |m| if (m.gate == .a4 or m.up == .a4 or m.down == .a4) return true,
+            .moe => {},
+        }
+    }
+    return false;
+}
+
+/// Geometry-level check matching `hasAffine4Layers` before weights are loaded (e.g. host-embedding fit).
+pub fn geometryHasAffine4Layers(g: geometry_mod.Geometry) bool {
+    if (g.exl3 or g.tfq3 or g.bf16 or g.kinds.modelopt) return false;
+    for (g.first..g.first + g.layers) |i| {
+        if (!g.moe()) {
+            for ([_]geometry_mod.Slot{ .gate, .up, .down }) |slot| {
+                if (cuda.qlinear.servedBits(g.bits.of(i, slot)) == 4) return true;
+            }
+        }
+        if (g.linear[i]) {
+            for ([_]geometry_mod.Slot{ .qkv, .z, .a, .b, .out }) |slot| {
+                if (cuda.qlinear.servedBits(g.bits.of(i, slot)) == 4) return true;
+            }
+        } else {
+            for ([_]geometry_mod.Slot{ .q, .k, .v, .o }) |slot| {
+                if (cuda.qlinear.servedBits(g.bits.of(i, slot)) == 4) return true;
+            }
+        }
+    }
+    return false;
+}
+
+/// Enable prompt INT8 and reserve its W4A8 workspace only when at least one loaded layer uses `.a4`.
+pub fn enableForLoaded(e: anytype) !bool {
+    if (!hasAffine4Layers(e.layers)) {
+        std.log.info("qwen3_5: skipping --prompt-precision int8 workspace (checkpoint has no 4-bit affine layer projections)", .{});
+        return false;
+    }
+    errdefer e.int8.deinit();
+    try e.int8.enable(e);
+    try e.warmPromptInt8();
+    return true;
+}
 
 pub const State = struct {
     on: bool = false,
@@ -88,6 +139,7 @@ pub fn Allocation(comptime Engine: type) type {
             const e = try gpa.create(Engine);
             e.* = undefined;
             e.int8 = .{};
+            if (comptime @hasField(Engine, "host_logits_rows")) e.host_logits_rows = 0;
             return e;
         }
     };
@@ -124,4 +176,49 @@ test "a chunk's returns to bf16 count once" {
     chunkEnd(&e, 16);
     try std.testing.expectEqual(@as(u64, 2), e.int8.fallbacks);
     try std.testing.expectEqual(@as(u32, 0), e.int8.fell);
+}
+
+test "geometryHasAffine4Layers distinguishes MLX 4-bit from 3-bit, EXL3, TFQ3, ModelOpt and BF16" {
+    var g: geometry_mod.Geometry = .{
+        .hidden = 2560,
+        .intermediate = 9216,
+        .layers = 4,
+        .vocab = 248320,
+        .k_heads = 16,
+        .v_heads = 32,
+        .q_heads = 16,
+        .kv_heads = 4,
+        .eps = 1e-6,
+        .tied = false,
+        .context = 262144,
+        .linear = @splat(true),
+    };
+    g.linear[3] = false;
+    try std.testing.expect(geometryHasAffine4Layers(g)); // uniform MLX 4-bit
+
+    // Uniform MLX 3-bit (even with 4-bit head) has no .a4 layer projections.
+    g.bits.proj = @splat(@splat(3));
+    g.bits.head = 4;
+    try std.testing.expect(!geometryHasAffine4Layers(g));
+
+    // A single active 4-bit layer slot enables it; an inactive attention slot on a linear layer does not.
+    g.bits.proj[0][@backingInt(geometry_mod.Slot.q)] = 4; // layer 0 is linear, so .q is unused
+    try std.testing.expect(!geometryHasAffine4Layers(g));
+    g.bits.proj[3][@backingInt(geometry_mod.Slot.q)] = 4; // layer 3 is attention, so .q is active
+    try std.testing.expect(geometryHasAffine4Layers(g));
+
+    // EXL3, TFQ3, ModelOpt and BF16 never create .a4 projections.
+    g.bits.proj = @splat(@splat(4));
+    var exl3 = g;
+    exl3.exl3 = true;
+    try std.testing.expect(!geometryHasAffine4Layers(exl3));
+    var tfq3 = g;
+    tfq3.tfq3 = true;
+    try std.testing.expect(!geometryHasAffine4Layers(tfq3));
+    var bf16 = g;
+    bf16.bf16 = true;
+    try std.testing.expect(!geometryHasAffine4Layers(bf16));
+    var mo = g;
+    mo.kinds.modelopt = true;
+    try std.testing.expect(!geometryHasAffine4Layers(mo));
 }

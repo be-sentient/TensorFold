@@ -49,7 +49,7 @@ fn measure(e: anytype, io: std.Io, ctx: *const cuda.Context, ck: anytype, fit: ?
     const main_rows = @max(prompt_rows, e.verify_rows);
     var measured = e.*;
     const main_pending = try scratch.scratch(&measured, main_rows, .measure);
-    const int8_pending = if (f.prompt_int8) blk: {
+    const int8_pending = if (f.prompt_int8 and @import("cuda_prompt_int8.zig").geometryHasAffine4Layers(e.g)) blk: {
         const k = @max(e.g.intermediate, e.g.valueWidth(), e.g.attnWidth(), e.g.hidden);
         break :blk cuda.w4a8.Kernels.scratch(prompt_rows, k);
     } else 0;

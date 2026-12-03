@@ -275,6 +275,7 @@ test "format coexistence: disjoint mixer and dense MLP scratch regions share one
     e.g = try geo.parse(t.allocator, c);
     e.scratch_buf = .{ .d = undefined, .ptr = 0x200000, .len = 1 << 30 };
     e.scratch_capacity = 0;
+    e.verify_rows = @import("src/families/qwen3_5/cuda_engine.zig").most_verify;
     const measured = try e.scratch(@import("src/families/qwen3_5/cuda_engine.zig").max_rows, .measure);
     try t.expectEqual(measured, try e.scratch(@import("src/families/qwen3_5/cuda_engine.zig").max_rows, .allocate));
     try t.expectEqual(e.y, e.gate);
