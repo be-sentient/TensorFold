@@ -161,8 +161,8 @@ fn fits(comptime F: type, loaded: anytype, o: api.Open, room: u64, window: u64, 
     return room -| stream_bytes * (n -| loaded.free_streams) >= want;
 }
 
-/// Plan streams first, then half their remaining room with a 16 GiB floor, unless the cache was explicit.
-pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize) kv_pool.Budget {
+/// Plan streams first, then half their remaining room with a 16 GiB floor (0 on compact unified), unless explicit.
+pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize, compact: bool) kv_pool.Budget {
     const rows = budget.windowRows(F);
     const want = if (host_mode) 0 else cacheWanted(F, o);
     var out: kv_pool.Budget = .{ .room = room, .engine = 0, .lanes = o.lanes, .fixed = o.lanes_fixed, .cache = want, .snaps = slots orelse named(o), .window = window + rows, .engine_paged = engine_paged, .kept_ppm = if (host_mode) 0 else kept_ppm, .slots_only = slots != null, .asked = o.prompt_cache_gib != null };
@@ -174,14 +174,14 @@ pub fn budgetOf(comptime F: type, l: kv_pool.Layout, room: u64, o: api.Open, win
         room -| (@as(u64, all.lanes - 1) *| (l.fixed_bytes +| (l.pages(out.window) + l.runPages()) *| l.pageBytes()))
     else
         all.snaps * l.snap_bytes + all.copied + all.kept;
-    out.cache = budget.cacheBytes(null, left, 0);
+    out.cache = budget.cacheBytesCompact(null, left, 0, compact);
     return out;
 }
 
 /// The pool beside the engine's own sequence (in `model`: a window, or on pages its fixed part); null: see `problem`.
-pub fn plan(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize) !?Plan {
+pub fn plan(comptime F: type, a: Allocator, l: kv_pool.Layout, room: u64, o: api.Open, window: u64, problem: *[]const u8, host_mode: bool, engine_paged: bool, kept_ppm: u32, slots: ?usize, compact: bool) !?Plan {
     const rows = budget.windowRows(F);
-    return kv_pool.plan(l, budgetOf(F, l, room, o, window, host_mode, engine_paged, kept_ppm, slots)) catch |e| {
+    return kv_pool.plan(l, budgetOf(F, l, room, o, window, host_mode, engine_paged, kept_ppm, slots, compact)) catch |e| {
         problem.* = switch (e) {
             error.NoStream => if (engine_paged) try std.fmt.allocPrint(a, "the CUDA memory budget fits no stream beside the model: one at a {d}-token window takes {d:.2} GiB of KV pages, and the budget leaves {d:.2} GiB", .{ window, toGib(l.pages(window + rows) * l.pageBytes()), toGib(room) }) else "the CUDA memory budget fits no stream beside the model",
             error.TooMany => try std.fmt.allocPrint(a, "--parallel {d} needs {d:.2} GiB for its other streams' fixed parts, state runs and a page each, and the CUDA memory budget leaves {d:.2} GiB: serve fewer, or free device memory", .{ o.lanes, toGib((o.lanes - 1) * (l.fixed_bytes + (1 + l.runPages()) * l.pageBytes())), toGib(room) }),
@@ -219,7 +219,7 @@ pub const Kept = struct {
     most: usize = std.math.maxInt(usize),
 };
 
-pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: u64, held: u64, host_budget: u64, host_mode: bool) Kept {
+pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: u64, held: u64, host_budget: u64, host_mode: bool, compact: bool) Kept {
     if (host_mode) return .{
         .snaps = 0,
         .copied = hostBudget(o, host_budget),
@@ -229,9 +229,9 @@ pub fn kept(comptime F: type, loaded: anytype, paged: ?Plan, o: api.Open, room: 
         .most = named(o) orelse std.math.maxInt(usize),
     };
     // on pages the plan set the cache aside already; `held` counts every stream at a whole window
-    if (comptime !@hasDecl(F, "snap_slots")) return .{ .snaps = 0, .copied = if (!@hasDecl(F, "snap_save")) 0 else if (paged) |p| p.copied + p.kept else budget.cacheBytes(o.prompt_cache_gib, room, held), .snap_bytes = 0 }; // kept: the store's budget, held as pool pages
+    if (comptime !@hasDecl(F, "snap_slots")) return .{ .snaps = 0, .copied = if (!@hasDecl(F, "snap_save")) 0 else if (paged) |p| p.copied + p.kept else budget.cacheBytesCompact(o.prompt_cache_gib, room, held, compact), .snap_bytes = 0 }; // kept: the store's budget, held as pool pages
     const b: u64 = loaded.snap_bytes;
-    const s = if (paged) |p| kv_pool.split(p.snaps * b + p.copied, b, p.snaps) else kv_pool.split(budget.cacheBytes(o.prompt_cache_gib, room, held), b, named(o));
+    const s = if (paged) |p| kv_pool.split(p.snaps * b + p.copied, b, p.snaps) else kv_pool.split(budget.cacheBytesCompact(o.prompt_cache_gib, room, held, compact), b, named(o));
     return .{ .snaps = s.snaps, .copied = s.copied, .snap_bytes = b };
 }
 
@@ -336,7 +336,7 @@ const Fixture = struct {
 test "kv merge: a host cache spends no device snapshot slots or copied-row budget" {
     const loaded = .{ .host_snaps = true, .snap_bytes = @as(u64, 8 << 20) };
     const o: api.Open = .{ .dir = "", .model_type = "n", .prompt_cache_gib = 1, .lanes = 4 };
-    const k = kept(Fixture, loaded, null, o, 256 << 20, 0, 1 << 30, host(Fixture, loaded));
+    const k = kept(Fixture, loaded, null, o, 256 << 20, 0, 1 << 30, host(Fixture, loaded), false);
     try std.testing.expectEqual(@as(usize, 0), k.snaps);
     try std.testing.expectEqual(@as(u64, 1 << 30), k.copied);
     try std.testing.expect(!k.device);
@@ -347,14 +347,14 @@ test "kv merge: an integrated GPU's host-budget cache names device memory, unles
     const a = arena.allocator();
     const loaded = .{ .host_snaps = true, .device_snaps = true, .snap_bytes = @as(u64, 8 << 20) };
     const o: api.Open = .{ .dir = "", .model_type = "q", .prompt_cache_gib = 8, .lanes = 4 };
-    const k = kept(Copies, loaded, null, o, 256 << 20, 0, 8 << 30, true);
+    const k = kept(Copies, loaded, null, o, 256 << 20, 0, 8 << 30, true, false);
     try std.testing.expect(k.host and k.device);
     const shown = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, k, false))[1];
     try std.testing.expectEqualStrings(", a 8.0 GiB prompt cache in device memory, budgeted as host memory", shown);
     var learning = o;
     learning.learn = "/s";
     learning.learn_conversations = true;
-    const disk = kept(Copies, loaded, null, learning, 256 << 20, 0, 8 << 30, true);
+    const disk = kept(Copies, loaded, null, learning, 256 << 20, 0, 8 << 30, true, false);
     try std.testing.expect(disk.host and !disk.device);
     const host_line = (try text(Copies, a, 1 << 30, null, null, false, false, 70000, disk, false))[1];
     const host_text = ", a 8.0 GiB prompt cache in host memory with 0 MiB of device staging";
@@ -393,10 +393,10 @@ test "kv pages: a family without snapshot slots keeps the paged plan's cache, no
     const l: kv_pool.Layout = .{ .fixed_bytes = 180 << 20, .token_bytes = 13_056, .page_tokens = 512, .snap_bytes = 0 };
     const p = try kv_pool.plan(l, .{ .room = 40 << 30, .engine = 0, .lanes = 4, .cache = 16 << 30 });
     const o: api.Open = .{ .dir = "", .model_type = "g", .lanes = 4 };
-    const k = kept(Copies, .{}, p, o, 40 << 30, 3 * (12 << 30), 0, false); // held: three streams at a 1M window
+    const k = kept(Copies, .{}, p, o, 40 << 30, 3 * (12 << 30), 0, false, false); // held: three streams at a 1M window
     try std.testing.expectEqual(@as(u64, 16 << 30), k.copied);
     try std.testing.expectEqual(@as(usize, 0), k.snaps);
-    try std.testing.expectEqual(@as(u64, 4 << 30), kept(Copies, .{}, null, o, 40 << 30, 3 * (12 << 30), 0, false).copied);
+    try std.testing.expectEqual(@as(u64, 4 << 30), kept(Copies, .{}, null, o, 40 << 30, 3 * (12 << 30), 0, false, false).copied);
 }
 const Owned = struct {
     pub const snap_save = 1;
@@ -410,11 +410,11 @@ test "kv pages: an engine whose own rows are pages plans a window of them first,
     const l: kv_pool.Layout = .{ .fixed_bytes = 180 << 20, .token_bytes = 13_056, .page_tokens = 512, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "", .model_type = "g", .lanes = 4, .prompt_cache_gib = 4 };
     try std.testing.expect(enginePaged(.{ .layout = @as(?kv_pool.Layout, l), .engine_paged = true }) and !enginePaged(.{ .layout = @as(?kv_pool.Layout, l) }));
-    const p = (try plan(Owned, a, l, 40 << 30, o, 8192, &problem, false, true, 0, null)).?;
+    const p = (try plan(Owned, a, l, 40 << 30, o, 8192, &problem, false, true, 0, null, false)).?;
     try std.testing.expectEqual(@as(u32, 4), p.lanes);
     try std.testing.expectEqual(@as(usize, 4 * 17), p.pages); // every stream at most 8,192 rows and a verify window: 17 pages
     const floor = 17 * l.pageBytes();
-    try std.testing.expectEqual(@as(?Plan, null), try plan(Owned, a, l, floor - 1, o, 8192, &problem, false, true, 0, null));
+    try std.testing.expectEqual(@as(?Plan, null), try plan(Owned, a, l, floor - 1, o, 8192, &problem, false, true, 0, null, false));
     try std.testing.expect(std.mem.indexOf(u8, problem, "8192-token window") != null);
     const shown = (try text(Owned, a, 180 << 20, l, p, true, false, 8192, .{ .snaps = 0, .copied = 4 << 30, .snap_bytes = 0 }, false))[0];
     try std.testing.expectEqualStrings("the engine's own and 3 more taking 68 pages of 512 rows (0.42 GiB) as they need them (enough for 4 at a 8192-token window), 180 MiB fixed each", shown);
@@ -488,7 +488,7 @@ test "KV admission: a refusal prices the running states beside the fixed part an
     var problem: []const u8 = "";
     const l: kv_pool.Layout = .{ .fixed_bytes = 1 << 30, .token_bytes = 1 << 28, .page_tokens = 4, .snap_bytes = 1, .run_bytes = 1 << 30 };
     const o: api.Open = .{ .dir = "", .model_type = "n", .lanes = 2, .lanes_fixed = true, .prompt_cache_gib = 0 };
-    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, arena.allocator(), l, 2 << 30, o, 8, &problem, false, false, 0, null));
+    try std.testing.expectEqual(@as(?Plan, null), try plan(struct {}, arena.allocator(), l, 2 << 30, o, 8, &problem, false, false, 0, null, false));
     try std.testing.expect(std.mem.indexOf(u8, problem, "needs 3.00 GiB") != null);
     try std.testing.expect(std.mem.indexOf(u8, problem, "state runs") != null);
 }
@@ -498,23 +498,23 @@ test "CUDA cache default scales pool copies after full stream windows without cu
     const F = struct {};
     const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1 << 20, .page_tokens = 1, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "model", .model_type = "qwen3_5", .lanes = 8 };
-    const b = budgetOf(F, l, 88 * GiB, o, 6144, false, true, 0, null);
+    const b = budgetOf(F, l, 88 * GiB, o, 6144, false, true, 0, null, false);
     const p = try kv_pool.plan(l, b);
     try std.testing.expectEqual(@as(u32, 8), p.lanes);
     try std.testing.expectEqual(@as(u64, 20 * GiB), b.cache);
     try std.testing.expectEqual(@as(u64, 20 * GiB), p.copied);
     var explicit = o;
     explicit.prompt_cache_gib = 8;
-    try std.testing.expectEqual(@as(u64, 8 * GiB), budgetOf(F, l, 88 * GiB, explicit, 6144, false, true, 0, null).cache);
+    try std.testing.expectEqual(@as(u64, 8 * GiB), budgetOf(F, l, 88 * GiB, explicit, 6144, false, true, 0, null, false).cache);
     explicit.prompt_cache_gib = 0;
-    try std.testing.expectEqual(@as(u64, 0), budgetOf(F, l, 88 * GiB, explicit, 6144, false, true, 0, null).cache);
+    try std.testing.expectEqual(@as(u64, 0), budgetOf(F, l, 88 * GiB, explicit, 6144, false, true, 0, null, false).cache);
 }
 
 test "CUDA cache default leaves seven full windows beside an unpaged engine" {
     const GiB: u64 = 1 << 30;
     const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1 << 20, .page_tokens = 1, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "model", .model_type = "n", .lanes = 8 };
-    const b = budgetOf(struct {}, l, 88 * GiB, o, 8192, false, false, 0, null);
+    const b = budgetOf(struct {}, l, 88 * GiB, o, 8192, false, false, 0, null, false);
     const p = try kv_pool.plan(l, b);
     try std.testing.expectEqual(@as(u32, 8), p.lanes);
     try std.testing.expectEqual(@as(u64, 16 * GiB), b.cache);
@@ -522,13 +522,13 @@ test "CUDA cache default leaves seven full windows beside an unpaged engine" {
     try std.testing.expectEqual(@as(u64, 16 * GiB), p.copied);
     var explicit = o;
     explicit.prompt_cache_gib = 40;
-    try std.testing.expectEqual(@as(u64, 40 * GiB), budgetOf(struct {}, l, 88 * GiB, explicit, 8192, false, false, 0, null).cache);
+    try std.testing.expectEqual(@as(u64, 40 * GiB), budgetOf(struct {}, l, 88 * GiB, explicit, 8192, false, false, 0, null, false).cache);
 }
 test "CUDA cache default uses half of unpaged room when it exceeds the floor" {
     const GiB: u64 = 1 << 30;
     const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1 << 20, .page_tokens = 1, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "model", .model_type = "n", .lanes = 8 };
-    const b = budgetOf(struct {}, l, 104 * GiB, o, 8192, false, false, 0, null);
+    const b = budgetOf(struct {}, l, 104 * GiB, o, 8192, false, false, 0, null, false);
     const p = try kv_pool.plan(l, b);
     try std.testing.expectEqual(@as(u64, 24 * GiB), b.cache);
     try std.testing.expectEqual(@as(u32, 8), p.lanes);
@@ -539,7 +539,7 @@ test "CUDA cache default leaves no copies when unpaged windows use all room" {
     const GiB: u64 = 1 << 30;
     const l: kv_pool.Layout = .{ .fixed_bytes = 0, .token_bytes = 1 << 20, .page_tokens = 1, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "model", .model_type = "n", .lanes = 8 };
-    const b = budgetOf(struct {}, l, 56 * GiB, o, 8192, false, false, 0, null);
+    const b = budgetOf(struct {}, l, 56 * GiB, o, 8192, false, false, 0, null, false);
     const p = try kv_pool.plan(l, b);
     try std.testing.expectEqual(@as(u64, 0), b.cache);
     try std.testing.expectEqual(@as(u32, 8), p.lanes);
@@ -559,10 +559,10 @@ test "kv pages: a family that keeps no prompts plans no cache, so its streams ta
     const o: api.Open = .{ .dir = "", .model_type = "d", .lanes = 8 };
     // rooms where a family that keeps prompts gets main's scaled default cache, the engine's own on pages or not
     for ([_]struct { bool, u64, u64 }{ .{ true, 88 * GiB, 6144 }, .{ false, 104 * GiB, 8192 } }) |c| {
-        try std.testing.expect(budgetOf(struct {}, l, c[1], o, c[2], false, c[0], 0, null).cache > 0);
-        try std.testing.expectEqual(@as(u64, 0), budgetOf(Promptless, l, c[1], o, c[2], false, c[0], 0, null).cache);
-        const plain = (try plan(struct {}, a, l, c[1], o, c[2], &problem, false, c[0], 0, null)).?;
-        const none = (try plan(Promptless, a, l, c[1], o, c[2], &problem, false, c[0], 0, null)).?;
+        try std.testing.expect(budgetOf(struct {}, l, c[1], o, c[2], false, c[0], 0, null, false).cache > 0);
+        try std.testing.expectEqual(@as(u64, 0), budgetOf(Promptless, l, c[1], o, c[2], false, c[0], 0, null, false).cache);
+        const plain = (try plan(struct {}, a, l, c[1], o, c[2], &problem, false, c[0], 0, null, false)).?;
+        const none = (try plan(Promptless, a, l, c[1], o, c[2], &problem, false, c[0], 0, null, false)).?;
         try std.testing.expect(plain.copied > 0 and none.copied == 0 and none.kept == 0 and none.taken == 0);
         try std.testing.expect(none.pages >= plain.pages);
         try std.testing.expectEqual(plain.lanes, none.lanes);
@@ -585,13 +585,13 @@ test "kv pages: LFM2-MoE keeps prompts without snapshot slots: its default cache
     const l: kv_pool.Layout = .{ .fixed_bytes = 180 << 20, .token_bytes = 13_056, .page_tokens = 512, .snap_bytes = 0 };
     const o: api.Open = .{ .dir = "", .model_type = "lfm2_moe", .lanes = 8 };
     // as any family that keeps prompts: main's default cache, scaled by the room the streams leave
-    const p = (try plan(lfm, arena.allocator(), l, 3 << 29, o, 8192, &problem, false, false, 0, null)).?;
-    try std.testing.expectEqual(try kv_pool.plan(l, budgetOf(struct {}, l, 3 << 29, o, 8192, false, false, 0, null)), p);
+    const p = (try plan(lfm, arena.allocator(), l, 3 << 29, o, 8192, &problem, false, false, 0, null, false)).?;
+    try std.testing.expectEqual(try kv_pool.plan(l, budgetOf(struct {}, l, 3 << 29, o, 8192, false, false, 0, null, false)), p);
     // on pages the store holds the plan's budget as pool pages; on fixed pages (TENSORFOLD_LFM2_KV_PAGES=0) the room's
-    const q = (try plan(lfm, arena.allocator(), l, 40 << 30, o, 8192, &problem, false, false, 0, null)).?;
+    const q = (try plan(lfm, arena.allocator(), l, 40 << 30, o, 8192, &problem, false, false, 0, null, false)).?;
     try std.testing.expect(q.copied + q.kept > 0);
-    try std.testing.expectEqual(q.copied + q.kept, kept(lfm, .{}, q, o, 40 << 30, 0, 0, false).copied);
-    const k = kept(lfm, .{}, null, o, 40 << 30, 0, 0, false);
+    try std.testing.expectEqual(q.copied + q.kept, kept(lfm, .{}, q, o, 40 << 30, 0, 0, false, false).copied);
+    const k = kept(lfm, .{}, null, o, 40 << 30, 0, 0, false, false);
     try std.testing.expectEqual(budget.cacheBytes(null, 40 << 30, 0), k.copied);
     // the startup line says the cache is reserved at load; a family without `snap_reserved` doesn't
     const want = try std.fmt.allocPrint(arena.allocator(), ", a {d:.1} GiB prompt cache, reserved at load", .{toGib(k.copied)});

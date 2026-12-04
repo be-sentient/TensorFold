@@ -25,7 +25,7 @@ pub const Media = struct {
     pub fn init(gpa: std.mem.Allocator, v: *vision.Vision, prompt: []const u32, images: []const Image, from: usize) !Media {
         const layout = try Layout.init(prompt, images, v.ids(), merge);
         for (images) |img| {
-            if (@as(usize, img.gh) * img.gw > max_patches) return error.BadImageGrid;
+            if (@as(usize, img.gh) * img.gw > v.tower.max_patches) return error.BadImageGrid;
             if (img.pixels.len != @as(usize, img.gh) * img.gw * patch_width) return error.BadImagePatches;
         }
         const c = v.tower.c;
@@ -60,7 +60,7 @@ pub const Media = struct {
                 try t.v.tower.encode(px, grids, out);
             }
         };
-        try runs(images, from, Tower{ .gpa = gpa, .v = v, .base = m.features.ptr, .width = c.out_hidden * 2 });
+        try runs(images, from, v.tower.max_patches, Tower{ .gpa = gpa, .v = v, .base = m.features.ptr, .width = c.out_hidden * 2 });
         fill(&layout, images, m.src, m.pos);
         return m;
     }
@@ -72,8 +72,8 @@ pub const Media = struct {
     }
 };
 
-/// The tower's runs of whole images (one call's patches each), `enc.run` at their first row, but runs before `from`.
-pub fn runs(images: []const Image, from: usize, enc: anytype) !void {
+/// Tower runs of whole images (up to `limit` patches each), `enc.run` at their first row, past `from`.
+pub fn runs(images: []const Image, from: usize, limit: usize, enc: anytype) !void {
     var done: usize = 0; // feature rows laid out
     var i: usize = 0;
     while (i < images.len) {
@@ -81,7 +81,8 @@ pub fn runs(images: []const Image, from: usize, enc: anytype) !void {
         var patches: usize = 0;
         while (j < images.len) : (j += 1) {
             const more = @as(usize, images[j].gh) * images[j].gw;
-            if (j > i and patches + more > max_patches) break;
+            if (more > limit) return error.BadImageGrid;
+            if (j > i and patches + more > limit) break;
             patches += more;
         }
         // a run ending by `from` is in the kept state; others keep a cold pass's members (cuBLASLt picks by shape)
@@ -180,12 +181,12 @@ test "a resumed image prompt skips only the tower runs its kept state holds, and
     };
     var cold_rows: [12]u32 = @splat(0xdead);
     var cold: Runs = .{ .rows = &cold_rows };
-    try runs(&images, 0, &cold);
+    try runs(&images, 0, max_patches, &cold);
     try t.expectEqual(@as(usize, 2), cold.calls);
     for ([_]usize{ 30, 22 }) |from| { // past both images of the first run, then inside its second image
         var warm_rows: [12]u32 = @splat(0xdead);
         var warm: Runs = .{ .rows = &warm_rows };
-        try runs(&images, from, &warm);
+        try runs(&images, from, max_patches, &warm);
         // a run is skipped whole or kept whole, with a cold pass's members
         try t.expectEqual(@as(usize, if (from == 30) 1 else 2), warm.calls);
         try t.expectEqual(@as(u32, if (from == 30) 40 else 10), warm.firsts[0]);
@@ -197,4 +198,27 @@ test "a resumed image prompt skips only the tower runs its kept state holds, and
             row += img.tokens;
         }
     }
+}
+
+test "tower runs split at a right-sized patch limit and reject any single oversized image" {
+    const t = std.testing;
+    const px: []const f32 = &.{};
+    const limit: usize = vision.patchCapacity(vision.Limits{ .image_tokens = 512, .max_images = 4 });
+    try t.expectEqual(@as(usize, 2048), limit);
+    // Two 32x48 (1536-patch) images each fit 2048 patches, so they split into two tower calls instead of overflowing.
+    const pair = [_]Image{
+        .{ .pixels = px, .gh = 32, .gw = 48, .at = 2, .tokens = 384 },
+        .{ .pixels = px, .gh = 32, .gw = 48, .at = 400, .tokens = 384 },
+    };
+    var out: [768]u32 = @splat(0);
+    var rec: Runs = .{ .rows = &out };
+    try runs(&pair, 0, limit, &rec);
+    try t.expectEqual(@as(usize, 2), rec.calls);
+    try t.expectEqual(@as(usize, 1), rec.sizes[0]);
+    try t.expectEqual(@as(usize, 1), rec.sizes[1]);
+    // A 64x48 (3072-patch) image exceeds the 2048-patch tower capacity and is rejected cleanly.
+    const oversized = [_]Image{.{ .pixels = px, .gh = 64, .gw = 48, .at = 2, .tokens = 768 }};
+    var rejected: Runs = .{ .rows = &out };
+    try t.expectError(error.BadImageGrid, runs(&oversized, 0, limit, &rejected));
+    try t.expectEqual(@as(usize, 0), rejected.calls);
 }

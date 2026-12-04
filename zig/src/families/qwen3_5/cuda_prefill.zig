@@ -20,7 +20,7 @@ fn nextCut(len: usize, chunks: []const u32, at: usize, max_rows: u32) usize {
 }
 
 /// Whether a cold pass over `len` rows (from 0) cuts a chunk at `pos`.
-fn coldCut(len: usize, chunks: []const u32, pos: usize) bool {
+pub fn coldCut(len: usize, chunks: []const u32, pos: usize) bool {
     var at: usize = 0;
     while (at < pos and at < len) at = nextCut(len, chunks, at, 0);
     return at == pos;

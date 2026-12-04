@@ -26,6 +26,7 @@ pub const Budget = struct {
     host_cache: bool,
     host_budget: u64, // a host prompt cache's bytes (0: none)
     share: bool, // TF_KV_SHARE: the prompt cache's kept states are pool pages
+    compact_unified: bool = false, // <16 GiB unified RAM: automatic cache leaves half of remaining room
 };
 
 /// The streams served, the page plan and layout or the KV ledger plan, and TF_KV_SHARE's count when states take slots.
@@ -72,14 +73,14 @@ pub fn count(comptime F: type, a: Allocator, loaded: anytype, o: api.Open, b: Bu
         const paged = if (host > 0)
             try @import("cuda_kv_host.zig").plan(a, l, wrapped.room, o, host, problem) orelse return null
         else
-            try kv_pages.plan(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots) orelse return null;
-        const planned = kv_pages.budgetOf(F, l, wrapped.room, o, @intCast(b.window), b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots);
+            try kv_pages.plan(F, a, l, wrapped.room, o, @intCast(b.window), problem, b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots, b.compact_unified) orelse return null;
+        const planned = kv_pages.budgetOf(F, l, wrapped.room, o, @intCast(b.window), b.host_cache, kv_pages.enginePaged(loaded), keptPpm(F, b.share), slots, b.compact_unified);
         return .{ .streams = paged.lanes, .paged = paged, .layout = l, .slots = slots, .planned = if (slots != null) planned else null, .extra_device = if (host > 0) try @import("cuda_kv_host.zig").deviceBytes(l) else 0 };
     }
     // --parallel caps the streams; each request reserves its own bytes (a family that allocates per request)
     if (ledger.wanted(F, loaded, b.stream_bytes)) {
         var short: ?ledger.Short = null;
-        const p = ledger.plan(F, loaded, o, .{ .room = b.room, .context = b.window, .host_budget = b.host_budget, .host_cache = b.host_cache }, &short) orelse {
+        const p = ledger.plan(F, loaded, o, .{ .room = b.room, .context = b.window, .host_budget = b.host_budget, .host_cache = b.host_cache, .compact_unified = b.compact_unified }, &short) orelse {
             problem.* = try std.fmt.allocPrint(a, no_stream, .{ b.window, toGib(short.?.one_full +| short.?.scratch), toGib(b.room), toGib(b.model), toGib(b.reserve), b.low });
             return null;
         };
@@ -152,7 +153,7 @@ test "TF_KV_SHARE unset or empty plans as before: no slot, and GLM's copies take
         const share = try @import("core").kv_prompts.sharing() > 0;
         const slots = try shareSlots(share, l.snap_bytes, false);
         try std.testing.expectEqual(@as(?usize, null), slots);
-        const b = kv_pages.budgetOf(Glm, l, (41 << 30) + 992 * mib, o, 1_048_576, false, true, keptPpm(Glm, share), slots);
+        const b = kv_pages.budgetOf(Glm, l, (41 << 30) + 992 * mib, o, 1_048_576, false, true, keptPpm(Glm, share), slots, false);
         try std.testing.expect(!b.slots_only);
         try std.testing.expectEqual(kv_pool.Plan{ .lanes = 8, .snaps = 0, .copied = 1572732928, .pages = 6147 }, try kv_pool.plan(l, b));
     }

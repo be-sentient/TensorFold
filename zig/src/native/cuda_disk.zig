@@ -243,7 +243,10 @@ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, 
     // a module that opens the store itself (several ranks' parts, say) declares attach, and takes identityOf from here
     if (comptime @hasDecl(K, "attach")) return K.attach(a, io, ctx, o, root, kernels, loaded, store) else {
         if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
-        const p = try K.probe(a, io, loaded.backend, loaded.target);
+        const p = if (comptime @hasDecl(K, "probeWithBudget"))
+            try K.probeWithBudget(a, io, loaded.backend, loaded.target, store.budget)
+        else
+            try K.probe(a, io, loaded.backend, loaded.target);
         const staging = stagingOf(K, loaded.target);
         const id = try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" });
         // a kept image's key also binds the prompt's files and a drafter's checkpoint (native/cuda_kept.zig)
@@ -251,6 +254,18 @@ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, 
         const longest: u32 = if (comptime @hasDecl(K, "longest")) K.longest(loaded.target) else 0;
         try open(o, root, key, p.rate, store, name, staging, longest);
     }
+}
+
+/// `attachKept`, turning any family open refusal (`F.explain(null, err)`) into `problem` (returns false).
+pub fn attachKeptChecked(comptime F: type, comptime K: type, a: Allocator, io: std.Io, ctx: *const cuda.Context, o: api.Open, root: []const u8, kernels: ?[]const u8, loaded: anytype, store: *api.prompt_cache.Store, problem: *[]const u8) !bool {
+    attachKept(K, F.model_type, a, io, ctx, o, root, kernels, loaded, store) catch |err| {
+        if (comptime @hasDecl(F, "explains_open")) if (F.explain(null, err)) |why| {
+            problem.* = why;
+            return false;
+        };
+        return err;
+    };
+    return true;
 }
 
 /// K.staging, else null (the store's default); a K that declares attach opens the store itself, its staging unread.

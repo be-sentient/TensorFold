@@ -27,7 +27,7 @@ pub const Cost = struct {
 pub const Plan = struct { total: u64, kept: kv_pages.Kept, one_full: u64, cost: Cost, standing: Standing = .{} };
 
 /// What the budget needs from load beyond the family.
-pub const Inputs = struct { room: u64, context: i64, host_budget: u64, host_cache: bool };
+pub const Inputs = struct { room: u64, context: i64, host_budget: u64, host_cache: bool, compact_unified: bool = false };
 
 /// Why no request fits: a full-window request's cost and the scratch it sits beside.
 pub const Short = struct { one_full: u64, scratch: u64 };
@@ -66,7 +66,7 @@ pub fn plan(comptime F: type, loaded: anytype, o: api.Open, in: Inputs, short: *
         return null;
     }
     const held = @as(u64, o.lanes - standing.streams) *| one_full;
-    const kept = kv_pages.kept(F, loaded, null, o, in.room - each.scratch, held, in.host_budget, in.host_cache);
+    const kept = kv_pages.kept(F, loaded, null, o, in.room - each.scratch, held, in.host_budget, in.host_cache, in.compact_unified);
     const device: u64 = if (kept.host) 0 else kept.snaps * kept.snap_bytes + kept.copied;
     const total = (in.room - each.scratch - device) +| standing.each *| standing.streams;
     return .{ .total = total, .kept = kept, .one_full = one_full, .cost = cost, .standing = standing };

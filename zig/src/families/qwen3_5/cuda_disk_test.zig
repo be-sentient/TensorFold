@@ -13,17 +13,42 @@ const Copy = reuse.Copy;
 
 /// Pinned host memory from the C heap, as the driver would hand it out.
 const HostFake = struct {
+    var live_allocs: usize = 0;
+    var alloc_count: usize = 0;
+    var live_bytes: usize = 0;
+    var peak_bytes: usize = 0;
+    fn resetPeak() void {
+        alloc_count = 0;
+        peak_bytes = live_bytes;
+    }
     fn alloc(p: *?*anyopaque, len: usize, _: c_uint) callconv(.c) cuda.abi.Result {
-        p.* = std.c.malloc(len);
-        return if (p.* == null) 2 else cuda.abi.success;
+        const raw = std.c.malloc(len + 16) orelse return 2;
+        const bytes: [*]u8 = @ptrCast(raw);
+        std.mem.writeInt(usize, bytes[0..@sizeOf(usize)], len, .little);
+        p.* = bytes + 16;
+        live_allocs += 1;
+        alloc_count += 1;
+        live_bytes += len;
+        peak_bytes = @max(peak_bytes, live_bytes);
+        return cuda.abi.success;
     }
     fn free(p: ?*anyopaque) callconv(.c) cuda.abi.Result {
-        std.c.free(p);
+        const ptr = p orelse return cuda.abi.success;
+        const base: [*]u8 = @as([*]u8, @ptrCast(ptr)) - 16;
+        const len = std.mem.readInt(usize, base[0..@sizeOf(usize)], .little);
+        live_allocs -= 1;
+        live_bytes -= len;
+        std.c.free(base);
         return cuda.abi.success;
     }
     var fail_sync = false;
     fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
         return if (fail_sync) cuda.abi.error_not_ready else cuda.abi.success;
+    }
+    fn dtoh(dst: ?*anyopaque, src: u64, len: usize, _: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+        const out: [*]u8 = @ptrCast(dst.?);
+        @memset(out[0..len], @truncate(src ^ len));
+        return cuda.abi.success;
     }
 };
 
@@ -55,6 +80,7 @@ const Fixture = struct {
         a.cuMemHostAlloc = HostFake.alloc;
         a.cuMemFreeHost = HostFake.free;
         a.cuStreamSynchronize = HostFake.sync;
+        a.cuMemcpyDtoHAsync_v2 = HostFake.dtoh;
         f.d = .{ .lib = undefined, .api = a };
         f.e = undefined;
         f.e.kit = null;
@@ -284,4 +310,202 @@ test "the probe releases its stream once whether its prompt pass, its wait or it
         try std.testing.expectError(c.err, disk.probe(std.testing.allocator, io, .{ .ptr = &target, .vtable = &ProbeTarget.vtable }, &f.t));
         try std.testing.expectEqual(@as(usize, 1), target.releases);
     }
+}
+
+test "probePlan scales prompt and mark inside compact contexts while keeping >= 4144 identical" {
+    const t = std.testing;
+    const prefill = @import("cuda_prefill.zig");
+    for ([_]usize{ 0, 4144, 8192, 32768 }) |cap| {
+        const p = try disk.probePlan(cap);
+        try t.expectEqual(disk.full_probe_len, p.len);
+        try t.expectEqual(@as(u32, engine.grid_rows), p.mark);
+        try t.expect(!p.cut);
+        try t.expect(prefill.coldCut(p.len, &.{}, p.mark));
+    }
+    for ([_]usize{ 4143, 4096, 2048, 512, 64, 4, 3 }) |cap| {
+        const p = try disk.probePlan(cap);
+        try t.expect(p.len + 1 <= cap);
+        try t.expect(p.mark > 0 and p.mark < p.len);
+        try t.expect(p.cut);
+        try t.expect(prefill.coldCut(p.len, &.{p.mark}, p.mark));
+    }
+    for ([_]usize{ 1, 2 }) |tiny| {
+        try t.expectError(error.ProbeContextTooSmall, disk.probePlan(tiny));
+    }
+    try t.expect(@import("cuda_native_explain.zig").explain(null, error.ProbeContextTooSmall) != null);
+}
+
+test "disk probe runs end-to-end through prefill.run on compact contexts (4096, 2048, 512) and 8192" {
+    const t = std.testing;
+    const prefill = @import("cuda_prefill.zig");
+    const FakeEngine = struct {
+        scratch_rows: usize,
+        forwards: usize = 0,
+        layers: [2]void = .{ {}, {} },
+        taps: [1]u32 = undefined,
+        n_taps: usize = 0,
+        learning: ?*const anyopaque = null,
+        mlp: ?*const anyopaque = null,
+        pockets: struct {
+            pub fn any(_: *const @This()) bool {
+                return false;
+            }
+        } = .{},
+        int8: struct { on: bool = false } = .{},
+        pub fn forward(self: *@This(), parts: []const engine.Part, ids_: []const u32, _: engine.Keep) !void {
+            self.forwards += 1;
+            parts[0].cache.len += ids_.len;
+            parts[0].cache.written += ids_.len;
+        }
+    };
+    const Runner = struct {
+        gpa: std.mem.Allocator,
+        e: FakeEngine,
+        capacity: usize,
+        cache: engine.Cache,
+        caches: *std.AutoHashMapUnmanaged(*Stream, *engine.Cache),
+        seen: *std.AutoHashMapUnmanaged(*Stream, []reuse.Seen),
+        fills: std.AutoHashMapUnmanaged(*Stream, void) = .empty,
+        vision: ?*@import("cuda_vision.zig").Vision = null,
+        prefix: ?*@import("cuda_prefix.zig").Prefix = null,
+        pages: ?*@import("cuda_pages.zig").Pages = null,
+        mtp: ?*const anyopaque = null,
+        releases: usize = 0,
+
+        fn of(p: *anyopaque) *@This() {
+            return @ptrCast(@alignCast(p));
+        }
+        pub fn seenOf(_: *@This(), _: []const @import("lanes").stream.Image) ![]reuse.Seen {
+            return &.{};
+        }
+        pub fn take(self: *@This(), _: usize, _: usize) !*engine.Cache {
+            return &self.cache;
+        }
+        pub fn give(_: *@This(), _: *engine.Cache) void {}
+        pub fn cacheOf(self: *@This(), _: *Stream) !*engine.Cache {
+            return &self.cache;
+        }
+        pub fn restoreKept(_: *@This(), _: *engine.Cache, _: *anyopaque, _: []const reuse.Seen) !void {}
+        fn prefillFn(p: *anyopaque, s: *Stream) anyerror!void {
+            try prefill.run(of(p), s);
+        }
+        fn releaseFn(p: *anyopaque, s: *Stream) void {
+            const self = of(p);
+            _ = self.caches.remove(s);
+            _ = self.seen.remove(s);
+            self.releases += 1;
+        }
+        const vtable: backend.Backend.VTable = .{
+            .prefill = prefillFn,
+            .first = ProbeTarget.first,
+            .queue = ProbeTarget.queue,
+            .read = ProbeTarget.read,
+            .verify = ProbeTarget.verify,
+            .keep = ProbeTarget.keep,
+            .draft = ProbeTarget.draft,
+            .release = releaseFn,
+        };
+    };
+
+    for ([_]usize{ 512, 2048, 4096, 8192 }) |cap| {
+        for ([_]usize{ engine.grid_rows, 2 * engine.grid_rows }) |solo_rows| {
+            var f: Fixture = .{ .d = undefined, .e = undefined };
+            f.init(false);
+            defer f.t.spares.deinit();
+            defer f.caches.deinit(t.allocator);
+            defer f.seen.deinit(t.allocator);
+            f.t.capacity = cap;
+            var cache: engine.Cache = undefined;
+            cache.state = .{ .d = &f.d, .ptr = 0x1000, .len = f.e.g.stateBytes() };
+            cache.kv = .{ .d = &f.d, .ptr = 0x100000, .len = f.e.g.kvBytes(cap, false) };
+            cache.cap = cap;
+            cache.len = 0;
+            cache.written = 0;
+            cache.delta = 0;
+            cache.last = null;
+            cache.paged = null;
+            cache.pend = 0;
+            cache.pbuf = null;
+            var runner: Runner = .{
+                .gpa = t.allocator,
+                .e = .{ .scratch_rows = solo_rows },
+                .capacity = cap,
+                .cache = cache,
+                .caches = &f.caches,
+                .seen = &f.seen,
+            };
+            defer runner.fills.deinit(t.allocator);
+            const allocs_before = HostFake.live_allocs;
+            const r = try disk.probe(t.allocator, t.io, .{ .ptr = &runner, .vtable = &Runner.vtable }, &f.t);
+            try t.expect(r.hash != 0);
+            try t.expect(r.rate > 0 and std.math.isFinite(r.rate));
+            try t.expectEqual(@as(usize, 2), runner.e.forwards); // marked cold cut + tail
+            try t.expectEqual(@as(usize, 1), runner.releases);
+            // One-shot startup probe must free its temporary pinned buffer rather than retaining it in t.spares.
+            try t.expectEqual(@as(u64, 0), f.t.spares.bytes());
+            try t.expectEqual(allocs_before, HostFake.live_allocs);
+        }
+    }
+    var tiny: Fixture = .{ .d = undefined, .e = undefined };
+    tiny.init(false);
+    defer tiny.t.spares.deinit();
+    tiny.t.capacity = 2;
+    var noop: ProbeTarget = .{};
+    try t.expectError(error.ProbeContextTooSmall, disk.probe(t.allocator, t.io, .{ .ptr = &noop, .vtable = &ProbeTarget.vtable }, &tiny.t));
+    try t.expectEqual(@as(usize, 0), noop.releases);
+
+    // Budget-bounded probe: clamp mark inside a small admitted budget, or refuse below-minimum with zero pinned bytes.
+    const MiB: u64 = 1 << 20;
+    // Wide geometry: at context=512, mark=464 exceeds 2 MiB, so a 2 MiB budget clamps cleanly inside budget.
+    var wide: Fixture = .{ .d = undefined, .e = undefined };
+    wide.init(false);
+    wide.e.g.layers = 16;
+    for (0..wide.e.g.layers) |i| wide.e.g.linear[i] = i % 4 != 3;
+    wide.e.g.kv_heads = 4;
+    defer wide.t.spares.deinit();
+    defer wide.caches.deinit(t.allocator);
+    defer wide.seen.deinit(t.allocator);
+    wide.t.capacity = 512;
+    const state_bytes = reuse.layoutOf(&wide.e, 0).total();
+    const row_bytes = reuse.layoutOf(&wide.e, 1).total() - state_bytes;
+    const full_512 = reuse.layoutOf(&wide.e, 464).total();
+    const clamp_budget = state_bytes + 100 * row_bytes;
+    try t.expect(state_bytes > 2 * MiB and full_512 > clamp_budget);
+    var wcache: engine.Cache = undefined;
+    wcache.state = .{ .d = &wide.d, .ptr = 0x1000, .len = wide.e.g.stateBytes() };
+    wcache.kv = .{ .d = &wide.d, .ptr = 0x100000, .len = wide.e.g.kvBytes(512, false) };
+    wcache.cap = 512;
+    wcache.len = 0;
+    wcache.written = 0;
+    wcache.delta = 0;
+    wcache.last = null;
+    wcache.paged = null;
+    wcache.pend = 0;
+    wcache.pbuf = null;
+    var wrunner: Runner = .{
+        .gpa = t.allocator,
+        .e = .{ .scratch_rows = engine.grid_rows },
+        .capacity = 512,
+        .cache = wcache,
+        .caches = &wide.caches,
+        .seen = &wide.seen,
+    };
+    defer wrunner.fills.deinit(t.allocator);
+    // Clamped budget: mark scales down so peak pinned snapshot stays <= clamp_budget (< full_512) and frees on return.
+    HostFake.resetPeak();
+    const clamped = try disk.probeWithBudget(t.allocator, t.io, .{ .ptr = &wrunner, .vtable = &Runner.vtable }, &wide.t, clamp_budget);
+    try t.expect(clamped.hash != 0);
+    try t.expect(HostFake.peak_bytes > 0 and HostFake.peak_bytes <= clamp_budget and HostFake.peak_bytes < full_512);
+    try t.expectEqual(@as(usize, 0), HostFake.live_bytes);
+    try t.expectEqual(@as(u64, 0), wide.t.spares.bytes());
+    // Below minimum (2 MiB and exact state+row-1): fails cleanly with zero pinned allocations and zero forwards.
+    for ([_]u64{ 2 * MiB, state_bytes + row_bytes - 1 }) |small_budget| {
+        wrunner.e.forwards = 0;
+        HostFake.resetPeak();
+        try t.expectError(error.ProbeBudgetTooSmall, disk.probeWithBudget(t.allocator, t.io, .{ .ptr = &wrunner, .vtable = &Runner.vtable }, &wide.t, small_budget));
+        try t.expectEqual(@as(usize, 0), HostFake.alloc_count);
+        try t.expectEqual(@as(usize, 0), HostFake.peak_bytes);
+        try t.expectEqual(@as(usize, 0), wrunner.e.forwards);
+    }
+    try t.expect(@import("cuda_native_explain.zig").explain(null, error.ProbeBudgetTooSmall) != null);
 }

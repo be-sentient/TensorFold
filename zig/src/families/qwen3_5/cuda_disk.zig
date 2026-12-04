@@ -114,17 +114,67 @@ pub fn bind(t: *Target, ctx: *const cuda.Context) void {
     t.ctx = ctx;
 }
 
+pub const full_probe_tail: usize = 40 + 7;
+pub const full_probe_len: usize = engine.grid_rows + full_probe_tail;
+/// Minimum context for a disk probe: at least 1 marked row, 1 tail row and 1 reply token.
+pub const min_probe_capacity: usize = 3;
+
+/// Prompt shape for `probe`: `cut` supplies a chunk start at `mark` when `mark < engine.grid_rows`.
+pub const ProbePlan = struct { len: usize, mark: u32, cut: bool };
+
+/// The disk probe's prompt length and kept mark for a server's `capacity` (0: unset, uses the full probe).
+pub fn probePlan(capacity: usize) error{ProbeContextTooSmall}!ProbePlan {
+    if (capacity == 0 or capacity > full_probe_len) {
+        return .{ .len = full_probe_len, .mark = engine.grid_rows, .cut = false };
+    }
+    if (capacity < min_probe_capacity) return error.ProbeContextTooSmall;
+    const len = capacity - 1; // leaves max_new = 1 inside `capacity`
+    const tail = @min(full_probe_tail, len / 2);
+    return .{ .len = len, .mark = @intCast(len - tail), .cut = true };
+}
+
+/// `probePlan` bounded so the temporary snapshot (state + mark * row) fits `budget_bytes` (0: unbounded).
+pub fn probePlanBounded(capacity: usize, state_bytes: u64, row_bytes: u64, budget_bytes: u64) error{ ProbeContextTooSmall, ProbeBudgetTooSmall }!ProbePlan {
+    const base = try probePlan(capacity);
+    if (budget_bytes == 0) return base;
+    if (state_bytes +| @as(u64, base.mark) *| row_bytes <= budget_bytes) return base;
+    if (state_bytes +| row_bytes > budget_bytes) return error.ProbeBudgetTooSmall;
+    const fit_mark: u32 = if (row_bytes == 0) base.mark else @intCast(@min(@as(u64, base.mark), (budget_bytes - state_bytes) / row_bytes));
+    const max_len = if (capacity == 0) full_probe_len else @min(full_probe_len, capacity - 1);
+    const tail = @min(@min(full_probe_tail, @as(usize, fit_mark)), max_len - fit_mark);
+    return .{ .len = @as(usize, fit_mark) + tail, .mark = fit_mark, .cut = fit_mark != engine.grid_rows };
+}
+
+/// A disk probe's hashed state and measured prompt rate.
+pub const ProbeResult = struct { hash: u64, rate: f64 };
+
 /// A fixed prompt's state at the first chunk cut, hashed (a kernel or driver change moves it), and its prompt rate.
-pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !struct { hash: u64, rate: f64 } {
-    var toks: [engine.grid_rows + 40 + 7]u32 = undefined;
-    for (&toks, 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
+pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !ProbeResult {
+    return probeWithBudget(a, io, backend, t, 0);
+}
+
+/// `probe` bounded so its live temporary pinned snapshot never exceeds `budget_bytes` (0: unbounded).
+pub fn probeWithBudget(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target, budget_bytes: u64) !ProbeResult {
+    const plan = if (budget_bytes == 0) try probePlan(t.capacity) else blk: {
+        _ = try probePlan(t.capacity);
+        const state_bytes = reuse.layoutOf(t.e, 0).total();
+        const row_bytes = reuse.layoutOf(t.e, 1).total() - state_bytes;
+        break :blk try probePlanBounded(t.capacity, state_bytes, row_bytes, budget_bytes);
+    };
+    var toks: [full_probe_len]u32 = undefined;
+    for (toks[0..plan.len], 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
     const Hook = struct {
         t: *Target,
         saved: ?*anyopaque = null,
         failed: ?anyerror = null,
         fn at(ptr: *anyopaque, s: *lanes.Stream, mark: u32) void {
             const p: *@This() = @ptrCast(@alignCast(ptr));
-            p.saved = reuse.save(p.t, s, mark) catch |e| {
+            const cache = p.t.caches.get(s) orelse {
+                p.failed = error.UnknownStream;
+                return;
+            };
+            // One-shot startup probe: pass null spares so its temporary buffer frees on drop instead of pinning RAM.
+            p.saved = reuse.saveCache(p.t.e, cache, mark, p.t.seen.get(s) orelse &.{}, p.t.onDevice(), null) catch |e| {
                 p.failed = e;
                 return;
             };
@@ -132,8 +182,9 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
     };
     var hook: Hook = .{ .t = t };
     defer if (hook.saved) |saved| reuse.drop(t, saved);
-    const marks = [_]u32{engine.grid_rows};
-    var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = &toks, .max_new = 1, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
+    const marks = [_]u32{plan.mark};
+    const chunks: []const u32 = if (plan.cut) &marks else &.{};
+    var s = try lanes.Stream.init(a, .{ .id = "probe", .prompt = toks[0..plan.len], .chunks = chunks, .max_new = 1, .reuse = .{ .marks = &marks, .hook = .{ .ptr = &hook, .at = Hook.at } } });
     defer s.deinit(a);
     const ns = pass: {
         defer backend.vtable.release(backend.ptr, &s); // once, whether the pass, its wait or nothing failed
@@ -147,7 +198,7 @@ pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Targe
     var h = std.hash.Wyhash.init(0x7135);
     h.update(std.mem.asBytes(&wordsOf(c)));
     h.update(c.host.bytes[0..c.len]);
-    return .{ .hash = h.final(), .rate = @as(f64, @floatFromInt(toks.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
+    return .{ .hash = h.final(), .rate = @as(f64, @floatFromInt(plan.len)) / (@as(f64, @floatFromInt(@max(ns, 1))) / 1e9) };
 }
 
 /// The execution witness's first path: the 2B's geometry, every module MLX affine 4-bit; null for any other checkpoint.

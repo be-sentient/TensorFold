@@ -90,6 +90,12 @@ fn textRope(gpa: std.mem.Allocator, config_json: []const u8) !?u32 {
 /// --vision's limits (native/cuda.zig's): image tokens a request holds in all, and images.
 pub const Limits = struct { image_tokens: u32, max_images: u32 };
 
+/// One tower call's patch capacity from `limits.image_tokens`, capped at `max_patches`.
+pub fn patchCapacity(limits: Limits) usize {
+    if (limits.image_tokens == 0) return max_patches;
+    return @min(max_patches, @as(usize, limits.image_tokens) *| (merge * merge));
+}
+
 /// A checkpoint's tower and its image processor (core/qwen_vl), read before any CUDA work.
 pub const Settings = struct {
     tower: Config,
@@ -139,7 +145,7 @@ pub const Vision = struct {
         if (c.out_hidden != width) return error.UnsupportedQwenVision;
         const v = try gpa.create(Vision);
         errdefer gpa.destroy(v);
-        const tower = try Tower.load(gpa, io, d, s, dir, c);
+        const tower = try Tower.loadWithCapacity(gpa, io, d, s, dir, c, patchCapacity(limits));
         const markers = [3]u32{ c.vision_start, c.image_token, c.vision_end };
         v.* = .{ .gpa = gpa, .io = io, .shared = settings.processor, .tower = tower, .limits = limits, .markers = markers };
         return v;
@@ -156,7 +162,8 @@ pub const Vision = struct {
 
     /// An image's bytes to the tower's patches (core/qwen_vl), at most `max_tokens` and one tower call's tokens.
     pub fn prepare(v: *const Vision, a: std.mem.Allocator, bytes: []const u8, max_tokens: u32) !vl.geometry.Prepared {
-        return vl.geometry.prepare(v.io, a, bytes, v.shared, @min(max_tokens, max_patches / (merge * merge)));
+        const cap_tokens: u32 = @intCast(v.tower.max_patches / (merge * merge));
+        return vl.geometry.prepare(v.io, a, bytes, v.shared, @min(max_tokens, cap_tokens));
     }
 
     /// The words for a prepare error the server cannot word (a JPEG library this machine lacks).
@@ -193,6 +200,7 @@ pub const Tower = struct {
     d: *const cuda.Driver,
     s: cuda.Stream,
     c: Config,
+    max_patches: usize = max_patches,
     mod: cuda.Module,
     f: Fns,
     lib: lt.Library,
@@ -213,23 +221,30 @@ pub const Tower = struct {
 
     /// The checkpoint's vision tensors (bf16) on stream `s`; the patch convolution's weight as [C, T, y, x] rows.
     pub fn load(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config) !*Tower {
+        return loadWithCapacity(gpa, io, d, s, dir, c, max_patches);
+    }
+
+    /// `load` sized for at most `capacity` patches per encode call (aligned to merge^2, capped at max_patches).
+    pub fn loadWithCapacity(gpa: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, s: cuda.Stream, dir: []const u8, c: Config, capacity: usize) !*Tower {
+        const clamped = if (capacity == 0) max_patches else @min(max_patches, capacity);
+        const cap = @min(max_patches, std.mem.alignForward(usize, clamped, merge * merge));
         const t = try gpa.create(Tower);
         errdefer gpa.destroy(t);
-        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined };
+        t.* = .{ .gpa = gpa, .d = d, .s = s, .c = c, .max_patches = cap, .mod = undefined, .f = undefined, .lib = undefined, .arena = undefined };
         t.lib = try lt.Library.open();
         errdefer t.lib.close();
         t.mod = try cuda.Module.load(d, cuda.kernels.qwen_vision);
         errdefer t.mod.unload();
         inline for (@typeInfo(Fns).@"struct".field_names) |name| @field(t.f, name) = try t.mod.function(if (comptime std.mem.eql(u8, name, "attention")) "tf_qv_attention72" else "tf_qv_" ++ name);
         if (c.headDim() == 64) t.f.attention = try t.mod.function("tf_qv_attention64");
-        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, max_patches));
+        t.arena = try DeviceBuffer.alloc(d, weightBytes(c) + scratchBytes(c, cap));
         errdefer t.arena.free();
         try t.arena.fill8(0, null); // touched once now: the driver commits memory on first touch, slowly
         try weights.load(gpa, io, dir, c, t);
         var inv: [72 / 4]f32 = undefined;
         invFreq(inv[0 .. c.headDim() / 4], c.headDim());
         t.inv = try t.put(std.mem.sliceAsBytes(inv[0 .. c.headDim() / 4]));
-        t.scratch = try t.take(scratchBytes(c, max_patches));
+        t.scratch = try t.take(scratchBytes(c, cap));
         return t;
     }
 
@@ -253,13 +268,19 @@ pub const Tower = struct {
         return n + a(c.headDim() / 4 * 4);
     }
 
+    /// Bytes for the fp32 Linear accumulator `acc`, covering both block projections and merger fc2 (`m4 * out_hidden`).
+    fn accBytes(c: Config, n: usize) usize {
+        const m4 = (n + merge * merge - 1) / (merge * merge);
+        return @max(n * @max(3 * c.hidden, c.intermediate), m4 * c.out_hidden) * 4;
+    }
+
     /// The scratch one tower call of `n` patches needs, in bytes (the patches' bf16 copy included).
     pub fn scratchBytes(c: Config, n: usize) usize {
         const hidden = c.hidden;
         const intermediate = c.intermediate;
         return n * patch_width * 2 + // patches
             2 * n * hidden * 2 + // x, h
-            n * @max(3 * hidden, intermediate) * 4 + // fp32 Linear out
+            accBytes(c, n) + // fp32 Linear out (blocks + merger fc2)
             3 * n * hidden * 2 + // q, k, v
             n * hidden * 2 + // attention out
             n * @max(intermediate, hidden) * 2 + // gelu rows
@@ -298,7 +319,7 @@ pub const Tower = struct {
             if (g.h == 0 or g.w == 0 or g.h % merge != 0 or g.w % merge != 0) return error.BadImageGrid;
             n += @as(usize, g.h) * g.w;
         }
-        if (n == 0 or n > max_patches or pixels.len != n * patch_width) return error.BadImagePatches;
+        if (n == 0 or n > t.max_patches or pixels.len != n * patch_width) return error.BadImagePatches;
         const gpa = t.gpa;
         const c = t.c;
         const out_hidden = c.out_hidden;
@@ -324,7 +345,7 @@ pub const Tower = struct {
             at += len;
         }
         var cur: u64 = t.scratch;
-        const end = t.scratch + scratchBytes(c, max_patches);
+        const end = t.scratch + scratchBytes(c, t.max_patches);
         const take_ = struct {
             fn f(p: *u64, len: usize) u64 {
                 const r = p.*;
@@ -335,7 +356,7 @@ pub const Tower = struct {
         const d_px = take_(&cur, n * patch_width * 2);
         const x = take_(&cur, n * hidden * 2);
         const h = take_(&cur, n * hidden * 2);
-        const acc = take_(&cur, n * @max(3 * hidden, intermediate) * 4);
+        const acc = take_(&cur, accBytes(c, n));
         const q = take_(&cur, n * hidden * 2);
         const k = take_(&cur, n * hidden * 2);
         const v = take_(&cur, n * hidden * 2);
