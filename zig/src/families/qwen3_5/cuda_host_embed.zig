@@ -35,10 +35,14 @@ pub fn release(e: anytype) void {
 
 /// Pending W4A8 prompt workspace for EXL3/TFQ3 loads: 0 unless `--prompt-precision int8` attaches a valid `.a4` MTP.
 pub fn mtpPromptInt8Bytes(gpa: std.mem.Allocator, io: std.Io, g: anytype, prompt_rows: usize, f: Fit) usize {
-    if (!f.prompt_int8) return 0;
+    const dir = f.drafter orelse return 0;
+    return mtpPromptInt8BytesFor(gpa, io, g, prompt_rows, f, @import("cuda_draft_config.zig").declared(gpa, io, dir));
+}
+
+fn mtpPromptInt8BytesFor(gpa: std.mem.Allocator, io: std.Io, g: anytype, prompt_rows: usize, f: Fit, dflash_declared: bool) usize {
+    if (!f.prompt_int8 or dflash_declared) return 0;
     const dir = f.drafter orelse return 0;
     if (g.exl3 and g.moe()) return 0;
-    if (@import("cuda_draft_config.zig").declared(gpa, io, dir)) return 0;
     _ = @import("cuda_mtp_weights.zig").allocationPlan(gpa, io, g, dir) catch return 0;
     const int8_rows = @max(prompt_rows, @min(f.context, @import("cuda_mtp_absorb.zig").prompt_kv_tile));
     return @import("cuda_prompt_int8.zig").workspaceBytes(g, int8_rows);
@@ -53,13 +57,15 @@ fn measure(e: anytype, io: std.Io, ctx: *const cuda.Context, ck: anytype, fit: ?
     const f = fit orelse return bytes;
     const unified = (try ctx.attribute(.integrated)) != 0;
     const stream = e.streamBytes(f.context);
-    const beside = if (f.drafter) |dir| try drafter(e, io, dir) else 0;
+    const draft_cfg = if (f.drafter) |dir| @import("cuda_draft_config.zig").readDeclared(e.gpa, io, dir) else null;
+    defer if (draft_cfg) |doc| doc.deinit();
+    const beside = if (draft_cfg) |doc| try drafter(e, io, f.drafter.?, doc.value) else 0;
     // EXL3/TFQ3 host-embedding decision must count the scratch that startup will commit before admission.
     const scratch = @import("cuda_scratch.zig");
     const prompt_rows = e.scratch_rows; // the context's rows, TF_QWEN35_CHUNK_SOLO's at most (cuda_solo.scratchRows)
     const main_rows = @max(prompt_rows, e.verify_rows);
     var measured = e.*;
-    const pending = try scratch.scratch(&measured, main_rows, .measure) + mtpPromptInt8Bytes(e.gpa, io, e.g, prompt_rows, f);
+    const pending = try scratch.scratch(&measured, main_rows, .measure) + mtpPromptInt8BytesFor(e.gpa, io, e.g, prompt_rows, f, draft_cfg != null);
     const extra_shards: u64 = if (e.g.tfq3) tfq3w.shardBytes(e.gpa, io, e.dir) else 0;
     if (!mapped(unified, f.room, bytes + extra_shards + pending + others, stream, beside)) return bytes;
     if (e.g.tfq3 and !tfq3w.hasBf16Embed(ck, e.g)) return bytes;
@@ -69,9 +75,9 @@ fn measure(e: anytype, io: std.Io, ctx: *const cuda.Context, ck: anytype, fit: ?
 }
 
 /// A DFlash2 drafter's device bytes: its weights (bf16 linears made 4-bit, 5/16) and one stream's ring, taps and frame.
-fn drafter(e: anytype, io: std.Io, dir: []const u8) !u64 {
+fn drafter(e: anytype, io: std.Io, dir: []const u8, config_root: std.json.Value) !u64 {
     const draft = @import("cuda_draft.zig");
-    const c = draft.Config.read(e.gpa, io, dir, e.g) catch return 0; // not a DFlash2 drafter: its open says why
+    const c = draft.Config.parseValue(config_root, e.g) catch return 0; // not a DFlash2 drafter: its open says why
     var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
     var total: u64 = 0;
