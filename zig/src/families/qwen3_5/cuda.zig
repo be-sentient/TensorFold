@@ -43,6 +43,8 @@ test {
     _ = @import("cuda_mtp_draw.zig");
     _ = @import("cuda_mtp_coupled_test.zig");
     _ = @import("cuda_mtp_budget.zig");
+    _ = @import("cuda_mtp_memory.zig");
+    _ = @import("cuda_host_embed.zig");
     _ = @import("cuda_mtp_bf16.zig");
     _ = @import("cuda_mtp_batch.zig");
     _ = config;

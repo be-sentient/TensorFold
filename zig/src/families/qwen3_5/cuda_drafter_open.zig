@@ -57,22 +57,23 @@ pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []con
     };
 }
 
+/// Enable W4A8 once from the parsed DFlash/DSpine config before `Draft.init` consumes that same `Config`.
+pub fn prepareDFlashInt8(e: anytype, allow_prompt_int8: bool, dc: draft_config.Config) !bool {
+    if (!allow_prompt_int8 or !prompt_int8.hasAffine4DSpine(e.g.heads, e.head, dc.kind, dc.rank)) return false;
+    return prompt_int8.enableForConsumer(e, dc.rank);
+}
+
 /// The DFlash2 drafter in `dir` over engine `p`, 4-bit only, and the target's windows timed for the round loop.
 fn openDFlash(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !Opened {
     if (bits != 4) return error.DrafterBitsUnsupported;
     const l: *Lanes = @ptrCast(@alignCast(p));
     if (l.e.g.exl3 and l.e.g.moe()) return error.Exl3DrafterUnsupported; // a dense checkpoint drafts as an MLX one
     if (l.caches.count() != 0 or l.pool.items.len != 0) return error.TapsAfterStreams;
-    // DSpine's table build prompts an `.a4` target head during Draft.init, so enable W4A8 before init.
-    const int8_enabled = if (l.prompt_int8 and l.e.g.heads and l.e.head == .a4) blk: {
-        const dc = try draft_config.Config.read(gpa, io, dir, l.e.g);
-        break :blk if (prompt_int8.hasAffine4DSpine(l.e.g.heads, l.e.head, dc.kind, dc.rank))
-            try prompt_int8.enableForConsumer(l.e, dc.rank)
-        else
-            false;
-    } else false;
+    // Parse config.json once so W4A8 reservation and DSpine table projection use the same `dc.rank`.
+    const dc = try draft_config.Config.read(gpa, io, dir, l.e.g);
+    const int8_enabled = try prepareDFlashInt8(l.e, l.prompt_int8, dc);
     errdefer if (int8_enabled) l.e.int8.deinit();
-    const d = try Draft.init(gpa, io, l.e, dir);
+    const d = try Draft.init(gpa, io, l.e, dir, dc);
     errdefer d.deinit();
     try l.e.setTaps(d.taps());
     d.target_taps = l.e.tapBytes();
@@ -89,11 +90,13 @@ fn openMtp(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, b
     if (l.e.g.exl3 and l.e.g.moe()) return error.Exl3DrafterUnsupported; // a dense checkpoint drafts as an MLX one
     if (l.caches.count() != 0 or l.pool.items.len != 0) return error.TapsAfterStreams;
     const calibration_cache_bytes = try native.cacheBytesWithTaps(l.e, l.e.window_rows, l.page_test, 1);
-    const d = try Mtp.initConfigured(gpa, io, l.e, dir, l.capacity, l.mtp_drafts, calibration_cache_bytes, l.room);
+    const mtp_prompt_rows = @min(l.capacity, mtp_absorb.prompt_kv_tile);
+    const int8_extra_bytes: usize = if (l.prompt_int8) prompt_int8.consumerExtraBytes(l.e, mtp_prompt_rows) else 0;
+    const d = try Mtp.initConfigured(gpa, io, l.e, dir, l.capacity, l.mtp_drafts, calibration_cache_bytes, int8_extra_bytes, l.room);
     errdefer d.deinit();
     // Attached `.a4` MTP weights prompt-absorb through `e.int8` even when the target has no `.a4` layers.
     const int8_enabled = if (l.prompt_int8 and prompt_int8.hasAffine4Mtp(d.w))
-        try prompt_int8.enableForConsumer(l.e, @min(l.capacity, mtp_absorb.prompt_kv_tile))
+        try prompt_int8.enableForConsumer(l.e, mtp_prompt_rows)
     else
         false;
     errdefer if (int8_enabled) l.e.int8.deinit();
@@ -321,4 +324,78 @@ test "MTP drafter selection: dense MTP explicitly refuses the standalone affine-
     file.close(io);
     try std.testing.expectEqual(DrafterKind.mtp, try selectDrafterDirectory(a, io, path, null));
     try std.testing.expectError(error.UnsupportedMtpWeightFormat, mtp_weights.allocationPlan(a, io, fixtureGeometry(), path));
+}
+
+test "DSpine open parses config.json once and hands the same Config to W4A8 reservation and Draft.init" {
+    const cuda = @import("cuda");
+    const layers = @import("cuda_layers.zig");
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    // Draft.init accepts the already-parsed Config directly, so openDFlash never rereads config.json.
+    const init_fn: *const fn (std.mem.Allocator, std.Io, *@import("cuda_engine.zig").Engine, []const u8, draft_config.Config) anyerror!*Draft = &Draft.init;
+    _ = init_fn;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(root);
+    const dspine_json =
+        \\{"architectures":["DFlashDraftModel"],"block_size":16,"code_bridge_second_pass":{"first_exact":4,
+        \\"head_topk":16,"mode":"serial_table"},"dflash_config":{"draft_block_causal":true,"mask_token_id":1,
+        \\"selected_prefix_code_bridge":{"code_size":256,"eps":1e-06,"kappa":10.0,"rank":64},
+        \\"selected_prefix_decode_mode":"serial","selected_prefix_feature_layers":[1],
+        \\"selected_prefix_feature_write_mode":"independent","selected_prefix_feature_writes":true,
+        \\"selected_prefix_last_write_refine":{"head_topk":16,"kind":"exact_sender","version":1,"weight":1.0},
+        \\"selected_prefix_terminal":false,"target_layer_ids":[0]},"head_dim":128,"hidden_size":256,
+        \\"intermediate_size":128,"is_causal":true,"layer_types":["sliding_attention"],"model_type":"qwen3",
+        \\"num_attention_heads":2,"num_hidden_layers":1,"num_key_value_heads":1,"num_target_layers":1,
+        \\"rms_norm_eps":1e-06,"rope_parameters":{"rope_theta":10000,"rope_type":"default"},
+        \\"sliding_window":64,"use_sliding_window":true,"vocab_size":256}
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dspine_json });
+    const g = fixtureGeometry();
+    const dc = try draft_config.Config.read(a, io, root, g);
+    // Delete config.json immediately: both reservation and Draft.init operate solely on `dc`.
+    try tmp.dir.deleteFile(io, "config.json");
+    try std.testing.expectEqual(draft_config.Config.Kind.dspine, dc.kind);
+    try std.testing.expectEqual(@as(usize, 64), dc.rank);
+
+    const Stub = struct {
+        var allocs: usize = 0;
+        var frees: usize = 0;
+        fn devAlloc(out: *u64, _: usize) callconv(.c) cuda.abi.Result {
+            allocs += 1;
+            out.* = 0x500000 + allocs * 0x1000;
+            return 0;
+        }
+        fn devFree(_: u64) callconv(.c) cuda.abi.Result {
+            frees += 1;
+            return 0;
+        }
+        fn sync(_: cuda.abi.Stream) callconv(.c) cuda.abi.Result {
+            return 0;
+        }
+    };
+    var d: cuda.Driver = undefined;
+    d.api.cuMemAlloc_v2 = Stub.devAlloc;
+    d.api.cuMemFree_v2 = Stub.devFree;
+    d.api.cuStreamSynchronize = Stub.sync;
+    const FakeEngine = struct {
+        d: *cuda.Driver,
+        stream: cuda.Stream,
+        g: @import("cuda_geometry.zig").Geometry,
+        head: layers.Proj,
+        scratch_rows: usize = 32,
+        int8: prompt_int8.State = .{},
+    };
+    Stub.allocs = 0;
+    Stub.frees = 0;
+    var e: FakeEngine = .{ .d = &d, .stream = .{ .d = &d, .handle = null }, .g = g, .head = .{ .a4 = .{ .w = 1, .s = 2, .b = 3, .n = 256, .k = 256, .npad = 256 } } };
+    try std.testing.expect(!try prepareDFlashInt8(&e, false, dc));
+    try std.testing.expectEqual(@as(usize, 0), Stub.allocs);
+    try std.testing.expect(try prepareDFlashInt8(&e, true, dc));
+    try std.testing.expectEqual(@as(usize, 2), Stub.allocs);
+    try std.testing.expect(e.int8.on and e.int8.capacity == dc.rank);
+    e.int8.deinit();
+    try std.testing.expectEqual(@as(usize, 2), Stub.frees);
 }

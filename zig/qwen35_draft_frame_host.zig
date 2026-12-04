@@ -402,6 +402,7 @@ test "Draft frames: combined target rows above capacity refuse before even settl
     e.stream = .{ .d = &driver, .handle = null };
     e.verify_rows = 64;
     e.learning = null;
+    e.penalties = .{};
     e.n_taps = 0;
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 2, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };
@@ -429,6 +430,7 @@ test "Draft frames: an unsupported prompt geometry is refused at admission" {
     e.stream = .{ .d = &driver, .handle = null };
     e.verify_rows = 64;
     e.learning = null;
+    e.penalties = .{};
     e.n_taps = 0;
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 1, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };
@@ -466,6 +468,7 @@ test "Draft frames: the geometry refusal precedes the request's own state" {
     e.stream = .{ .d = &driver, .handle = null };
     e.verify_rows = 64;
     e.learning = null;
+    e.penalties = .{};
     e.n_taps = 0;
     e.kv8 = false;
     e.g = .{ .hidden = 256, .intermediate = 256, .layers = 1, .vocab = 256, .k_heads = 1, .v_heads = 1, .q_heads = 1, .kv_heads = 1, .eps = 1e-6, .tied = true, .context = 256, .linear = @splat(true) };

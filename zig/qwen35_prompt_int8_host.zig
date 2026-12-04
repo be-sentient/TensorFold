@@ -286,6 +286,10 @@ test "prompt int8: Engine.forward pre-ensures host_logits before mutating cache 
     e.verify_rows = 16;
     e.host_logits = .{ .d = &d, .bytes = @as([*]align(16) u8, @ptrFromInt(0x700000))[0..128] };
     e.host_logits_rows = 1;
+    e.penalties = .{};
+    defer e.penalties.deinit(T.allocator);
+    try e.penalties.row(T.allocator, 0, .{ .presence = 1.0, .frequency = 0.0 }, &.{7});
+    try T.expectEqual(@as(usize, 1), e.penalties.len());
 
     var cache = capacityCache(&d);
     cache.len = 3;
@@ -295,10 +299,11 @@ test "prompt int8: Engine.forward pre-ensures host_logits before mutating cache 
     Trace.reset();
     Trace.fail_host_alloc = true;
     try T.expectError(error.NotReady, e.forward(&parts, &ids, .logits));
-    // Pre-flight OOM stops before advancing cache, bumping epoch, freeing old host_logits, or launching kernels.
+    // Pre-flight OOM clears staged penalties and stops before advancing cache, bumping epoch, or launching kernels.
     try T.expectEqual(@as(usize, 0), Trace.count);
     try T.expectEqual(@as(usize, 1), Trace.host_allocs);
     try T.expectEqual(@as(usize, 0), Trace.host_frees);
+    try T.expectEqual(@as(usize, 0), e.penalties.len());
     try T.expectEqual(@as(usize, 3), cache.len);
     try T.expect(cache.last == null);
     try T.expectEqual(@as(u64, 0), e.mtp_prompt.epoch);
@@ -432,10 +437,12 @@ test "prompt int8: attached .a4 MTP and DSpine consumers enable W4A8 on non-.a4 
     try T.expect(q.prompt_int8.hasAffine4Mtp(routed_a4_mtp));
 
     // Enabling for MTP with 512-row prompt KV tile sizes workspace to max(scratch_rows=256, 512) = 512.
+    try T.expectEqual(q.prompt_int8.workspaceBytes(e.g, 512), q.prompt_int8.consumerExtraBytes(&e, 512));
     try T.expect(try q.prompt_int8.enableForConsumer(&e, 512));
     try T.expectEqual(@as(usize, 2), Trace.allocations);
     try T.expect(e.int8.on and e.int8.capacity == 512);
-    // Repeated enableForConsumer on already-on engine with sufficient capacity is a no-op and returns false.
+    // Once enabled at sufficient capacity, consumerExtraBytes is 0 (no double-counting) and enable is a no-op.
+    try T.expectEqual(@as(usize, 0), q.prompt_int8.consumerExtraBytes(&e, 512));
     try T.expect(!try q.prompt_int8.enableForConsumer(&e, 512));
     try T.expectEqual(@as(usize, 2), Trace.allocations);
     Trace.count = 0;

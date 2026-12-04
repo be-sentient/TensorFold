@@ -47,6 +47,21 @@ pub fn enableForLoaded(e: anytype) !bool {
     return true;
 }
 
+/// Device bytes of W4A8 prompt workspace (plus 4-byte flag) for `rows` rows on geometry `g`.
+pub fn workspaceBytes(g: anytype, rows: usize) usize {
+    const k = @max(g.intermediate, g.valueWidth(), g.attnWidth(), g.hidden);
+    return cuda.w4a8.Kernels.scratch(rows, k) + 4;
+}
+
+/// Additional device bytes `enableForConsumer(e, rows)` commits (0 when already on with enough capacity).
+pub fn consumerExtraBytes(e: anytype, rows: usize) usize {
+    const need = @max(e.scratch_rows, rows);
+    if (e.int8.on and e.int8.capacity >= need) return 0;
+    const k = @max(e.g.intermediate, e.g.valueWidth(), e.g.attnWidth(), e.g.hidden);
+    const flag: usize = if (e.int8.flag == null) 4 else 0;
+    return cuda.w4a8.Kernels.scratch(scratch_memory.growthCapacity(e.int8.capacity, need, e.scratch_rows), k) + flag;
+}
+
 /// Enable prompt INT8 if off and reserve at least `max(e.scratch_rows, rows)` rows; true if newly enabled.
 pub fn enableForConsumer(e: anytype, rows: usize) !bool {
     const need = @max(e.scratch_rows, rows);
