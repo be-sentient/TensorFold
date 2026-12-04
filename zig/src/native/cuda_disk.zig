@@ -243,7 +243,10 @@ pub fn attachKept(comptime K: type, name: []const u8, a: Allocator, io: std.Io, 
     // a module that opens the store itself (several ranks' parts, say) declares attach, and takes identityOf from here
     if (comptime @hasDecl(K, "attach")) return K.attach(a, io, ctx, o, root, kernels, loaded, store) else {
         if (@hasDecl(K, "bind")) K.bind(loaded.target, ctx); // the context the store's copies make current
-        const p = try K.probe(a, io, loaded.backend, loaded.target);
+        const p = if (comptime @hasDecl(K, "probeWithBudget"))
+            try K.probeWithBudget(a, io, loaded.backend, loaded.target, store.budget)
+        else
+            try K.probe(a, io, loaded.backend, loaded.target);
         const staging = stagingOf(K, loaded.target);
         const id = try keptKey(K, a, io, ctx, o.dir, kernels, loaded.target, p.hash, .{ .family = name, .backend = "cuda" });
         // a kept image's key also binds the prompt's files and a drafter's checkpoint (native/cuda_kept.zig)

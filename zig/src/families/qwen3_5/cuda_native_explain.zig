@@ -26,6 +26,7 @@ pub fn explain(ctx: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.QwenKvHostNeedsPages => "TF_QWEN_KV_HOST keeps the KV pages in pinned host memory: set TF_QWEN_KV_PAGES (with TF_QWEN_KV_PAGES_ALL=1 for a single stream) so there are pages to place",
         error.UnsupportedQwenVision => "--vision: this checkpoint's image tower or text M-RoPE is not one the CUDA engine reads",
         error.ProbeContextTooSmall => "--learn-conversations: --context is too small for the disk-cache startup probe; raise --context",
+        error.ProbeBudgetTooSmall => "--learn-conversations: prompt-cache budget is too small for one disk-cache probe snapshot; raise --prompt-cache-gib",
         else => sm110_modes.explain(err),
     };
     return switch (err) {

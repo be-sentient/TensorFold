@@ -133,9 +133,34 @@ pub fn probePlan(capacity: usize) error{ProbeContextTooSmall}!ProbePlan {
     return .{ .len = len, .mark = @intCast(len - tail), .cut = true };
 }
 
+/// `probePlan` bounded so the temporary snapshot (state + mark * row) fits `budget_bytes` (0: unbounded).
+pub fn probePlanBounded(capacity: usize, state_bytes: u64, row_bytes: u64, budget_bytes: u64) error{ ProbeContextTooSmall, ProbeBudgetTooSmall }!ProbePlan {
+    const base = try probePlan(capacity);
+    if (budget_bytes == 0) return base;
+    if (state_bytes +| @as(u64, base.mark) *| row_bytes <= budget_bytes) return base;
+    if (state_bytes +| row_bytes > budget_bytes) return error.ProbeBudgetTooSmall;
+    const fit_mark: u32 = if (row_bytes == 0) base.mark else @intCast(@min(@as(u64, base.mark), (budget_bytes - state_bytes) / row_bytes));
+    const max_len = if (capacity == 0) full_probe_len else @min(full_probe_len, capacity - 1);
+    const tail = @min(@min(full_probe_tail, @as(usize, fit_mark)), max_len - fit_mark);
+    return .{ .len = @as(usize, fit_mark) + tail, .mark = fit_mark, .cut = fit_mark != engine.grid_rows };
+}
+
+/// A disk probe's hashed state and measured prompt rate.
+pub const ProbeResult = struct { hash: u64, rate: f64 };
+
 /// A fixed prompt's state at the first chunk cut, hashed (a kernel or driver change moves it), and its prompt rate.
-pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !struct { hash: u64, rate: f64 } {
-    const plan = try probePlan(t.capacity);
+pub fn probe(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target) !ProbeResult {
+    return probeWithBudget(a, io, backend, t, 0);
+}
+
+/// `probe` bounded so its live temporary pinned snapshot never exceeds `budget_bytes` (0: unbounded).
+pub fn probeWithBudget(a: Allocator, io: std.Io, backend: lanes.backend.Backend, t: *Target, budget_bytes: u64) !ProbeResult {
+    const plan = if (budget_bytes == 0) try probePlan(t.capacity) else blk: {
+        _ = try probePlan(t.capacity);
+        const state_bytes = reuse.layoutOf(t.e, 0).total();
+        const row_bytes = reuse.layoutOf(t.e, 1).total() - state_bytes;
+        break :blk try probePlanBounded(t.capacity, state_bytes, row_bytes, budget_bytes);
+    };
     var toks: [full_probe_len]u32 = undefined;
     for (toks[0..plan.len], 0..) |*x, i| x.* = @intCast(1000 + i * 7919 % 50000);
     const Hook = struct {

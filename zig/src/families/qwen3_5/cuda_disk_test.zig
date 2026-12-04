@@ -14,15 +14,31 @@ const Copy = reuse.Copy;
 /// Pinned host memory from the C heap, as the driver would hand it out.
 const HostFake = struct {
     var live_allocs: usize = 0;
+    var alloc_count: usize = 0;
+    var live_bytes: usize = 0;
+    var peak_bytes: usize = 0;
+    fn resetPeak() void {
+        alloc_count = 0;
+        peak_bytes = live_bytes;
+    }
     fn alloc(p: *?*anyopaque, len: usize, _: c_uint) callconv(.c) cuda.abi.Result {
-        p.* = std.c.malloc(len);
-        if (p.* == null) return 2;
+        const raw = std.c.malloc(len + 16) orelse return 2;
+        const bytes: [*]u8 = @ptrCast(raw);
+        std.mem.writeInt(usize, bytes[0..@sizeOf(usize)], len, .little);
+        p.* = bytes + 16;
         live_allocs += 1;
+        alloc_count += 1;
+        live_bytes += len;
+        peak_bytes = @max(peak_bytes, live_bytes);
         return cuda.abi.success;
     }
     fn free(p: ?*anyopaque) callconv(.c) cuda.abi.Result {
-        if (p != null) live_allocs -= 1;
-        std.c.free(p);
+        const ptr = p orelse return cuda.abi.success;
+        const base: [*]u8 = @as([*]u8, @ptrCast(ptr)) - 16;
+        const len = std.mem.readInt(usize, base[0..@sizeOf(usize)], .little);
+        live_allocs -= 1;
+        live_bytes -= len;
+        std.c.free(base);
         return cuda.abi.success;
     }
     var fail_sync = false;
@@ -437,4 +453,59 @@ test "disk probe runs end-to-end through prefill.run on compact contexts (4096, 
     var noop: ProbeTarget = .{};
     try t.expectError(error.ProbeContextTooSmall, disk.probe(t.allocator, t.io, .{ .ptr = &noop, .vtable = &ProbeTarget.vtable }, &tiny.t));
     try t.expectEqual(@as(usize, 0), noop.releases);
+
+    // Budget-bounded probe: clamp mark inside a small admitted budget, or refuse below-minimum with zero pinned bytes.
+    const MiB: u64 = 1 << 20;
+    // Wide geometry: at context=512, mark=464 exceeds 2 MiB, so a 2 MiB budget clamps cleanly inside budget.
+    var wide: Fixture = .{ .d = undefined, .e = undefined };
+    wide.init(false);
+    wide.e.g.layers = 16;
+    for (0..wide.e.g.layers) |i| wide.e.g.linear[i] = i % 4 != 3;
+    wide.e.g.kv_heads = 4;
+    defer wide.t.spares.deinit();
+    defer wide.caches.deinit(t.allocator);
+    defer wide.seen.deinit(t.allocator);
+    wide.t.capacity = 512;
+    const state_bytes = reuse.layoutOf(&wide.e, 0).total();
+    const row_bytes = reuse.layoutOf(&wide.e, 1).total() - state_bytes;
+    const full_512 = reuse.layoutOf(&wide.e, 464).total();
+    const clamp_budget = state_bytes + 100 * row_bytes;
+    try t.expect(state_bytes > 2 * MiB and full_512 > clamp_budget);
+    var wcache: engine.Cache = undefined;
+    wcache.state = .{ .d = &wide.d, .ptr = 0x1000, .len = wide.e.g.stateBytes() };
+    wcache.kv = .{ .d = &wide.d, .ptr = 0x100000, .len = wide.e.g.kvBytes(512, false) };
+    wcache.cap = 512;
+    wcache.len = 0;
+    wcache.written = 0;
+    wcache.delta = 0;
+    wcache.last = null;
+    wcache.paged = null;
+    wcache.pend = 0;
+    wcache.pbuf = null;
+    var wrunner: Runner = .{
+        .gpa = t.allocator,
+        .e = .{ .scratch_rows = engine.grid_rows },
+        .capacity = 512,
+        .cache = wcache,
+        .caches = &wide.caches,
+        .seen = &wide.seen,
+    };
+    defer wrunner.fills.deinit(t.allocator);
+    // Clamped budget: mark scales down so peak pinned snapshot stays <= clamp_budget (< full_512) and frees on return.
+    HostFake.resetPeak();
+    const clamped = try disk.probeWithBudget(t.allocator, t.io, .{ .ptr = &wrunner, .vtable = &Runner.vtable }, &wide.t, clamp_budget);
+    try t.expect(clamped.hash != 0);
+    try t.expect(HostFake.peak_bytes > 0 and HostFake.peak_bytes <= clamp_budget and HostFake.peak_bytes < full_512);
+    try t.expectEqual(@as(usize, 0), HostFake.live_bytes);
+    try t.expectEqual(@as(u64, 0), wide.t.spares.bytes());
+    // Below minimum (2 MiB and exact state+row-1): fails cleanly with zero pinned allocations and zero forwards.
+    for ([_]u64{ 2 * MiB, state_bytes + row_bytes - 1 }) |small_budget| {
+        wrunner.e.forwards = 0;
+        HostFake.resetPeak();
+        try t.expectError(error.ProbeBudgetTooSmall, disk.probeWithBudget(t.allocator, t.io, .{ .ptr = &wrunner, .vtable = &Runner.vtable }, &wide.t, small_budget));
+        try t.expectEqual(@as(usize, 0), HostFake.alloc_count);
+        try t.expectEqual(@as(usize, 0), HostFake.peak_bytes);
+        try t.expectEqual(@as(usize, 0), wrunner.e.forwards);
+    }
+    try t.expect(@import("cuda_native_explain.zig").explain(null, error.ProbeBudgetTooSmall) != null);
 }

@@ -326,20 +326,68 @@ test "disk identity: Nemotron CUDA resolved checkpoint math, expert ranks and gr
     try fixture.misses(before, try nemotronKey(&x, &e), changed.items);
 }
 
-test "attachKeptChecked routes family open refusals like ProbeContextTooSmall through F.explain" {
+test "attachKeptChecked routes family open refusals through F.explain and open teardown leaks nothing on null or error" {
+    const api = @import("engine_api");
+    const native_cuda = @import("cuda.zig");
+    const kv_pages = @import("cuda_kv_pool.zig");
+    const gpa = t.allocator;
+    const NoopSnaps = struct {
+        fn bytes(_: *anyopaque, _: u32) u64 {
+            return 0;
+        }
+        fn save(_: *anyopaque, _: ?*anyopaque, _: u32) anyerror!*anyopaque {
+            return error.Unexpected;
+        }
+        fn restore(_: *anyopaque, _: ?*anyopaque, _: *anyopaque) anyerror!void {
+            return error.Unexpected;
+        }
+        fn drop(_: *anyopaque, _: *anyopaque) void {}
+        const vtable: api.prompt_cache.Snapshots.VTable = .{ .bytes = bytes, .save = save, .restore = restore, .drop = drop };
+    };
+    const Run = struct {
+        fn openAttach(comptime K: type, target: *qwen.reuse.Target, budget_bytes: u64, problem: *[]const u8) !?*native_cuda.Host {
+            var opened = false;
+            const h = try gpa.create(native_cuda.Host);
+            defer if (!opened) gpa.destroy(h);
+            h.* = .{ .gpa = gpa, .gpu = null, .family = target, .release = undefined, .inner = undefined, .vtable = undefined, .cfg = undefined, .clock = undefined, .core = undefined, .host = undefined };
+            h.startup = try gpa.dupe(u8, "startup-line");
+            defer if (!opened) gpa.free(h.startup);
+            const store = try gpa.create(api.prompt_cache.Store);
+            store.* = api.prompt_cache.Store.init(gpa, .{ .ptr = target, .vtable = &NoopSnaps.vtable }, .{}, budget_bytes);
+            h.store = store;
+            defer if (!opened) if (h.store) |s| kv_pages.closeStore(gpa, s);
+            const loaded = .{ .backend = @as(@import("lanes").backend.Backend, undefined), .target = target };
+            const o: api.Open = .{ .dir = "", .model_type = qwen.native.model_type };
+            if (!try disk.attachKeptChecked(qwen.native, K, gpa, t.io, undefined, o, "/r", null, loaded, store, problem)) return null;
+            opened = true;
+            return h;
+        }
+    };
     var e: qwen.Engine = undefined;
+    e.kv8 = false;
+    e.g.hidden = 256;
+    e.g.k_heads = 2;
+    e.g.v_heads = 4;
+    e.g.q_heads = 4;
+    e.g.kv_heads = 2;
+    e.g.layers = 8;
+    e.g.first = 0;
+    e.g.whole = 0;
+    @memset(&e.g.linear, false);
+    for (0..e.g.layers) |i| e.g.linear[i] = i % 4 != 3;
     var target: qwen.reuse.Target = .{ .e = &e, .caches = undefined, .seen = undefined, .capacity = 2 };
-    const loaded = .{ .backend = @as(@import("lanes").backend.Backend, undefined), .target = &target };
     var problem: []const u8 = "";
-    const o: @import("engine_api").Open = .{ .dir = "", .model_type = qwen.native.model_type };
-    const ok = try disk.attachKeptChecked(qwen.native, qwen.native.kept_disk, t.allocator, t.io, undefined, o, "/r", null, loaded, undefined, &problem);
-    try t.expect(!ok);
+    try t.expectEqual(@as(?*native_cuda.Host, null), try Run.openAttach(qwen.native.kept_disk, &target, 1 << 30, &problem));
     try t.expectEqualStrings(qwen.native.explain(null, error.ProbeContextTooSmall).?, problem);
-    // Unexplained errors from attachKept still propagate to the caller unchanged.
+    target.capacity = 512;
+    problem = "";
+    try t.expectEqual(@as(?*native_cuda.Host, null), try Run.openAttach(qwen.native.kept_disk, &target, 64, &problem));
+    try t.expectEqualStrings(qwen.native.explain(null, error.ProbeBudgetTooSmall).?, problem);
+    // Unexplained errors from attachKept still propagate to the caller unchanged, with zero leaked resources.
     const FailK = struct {
-        pub fn attach(_: std.mem.Allocator, _: std.Io, _: *const cuda.Context, _: @import("engine_api").Open, _: []const u8, _: ?[]const u8, _: anytype, _: *@import("engine_api").prompt_cache.Store) !void {
+        pub fn attach(_: std.mem.Allocator, _: std.Io, _: *const cuda.Context, _: api.Open, _: []const u8, _: ?[]const u8, _: anytype, _: *api.prompt_cache.Store) !void {
             return error.InjectedUnexplained;
         }
     };
-    try t.expectError(error.InjectedUnexplained, disk.attachKeptChecked(qwen.native, FailK, t.allocator, t.io, undefined, o, "/r", null, loaded, undefined, &problem));
+    try t.expectError(error.InjectedUnexplained, Run.openAttach(FailK, &target, 1 << 30, &problem));
 }
