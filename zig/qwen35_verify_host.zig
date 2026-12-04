@@ -87,6 +87,8 @@ fn device(d: *cuda.Driver, gb10: bool, wide: bool) q.engine.Engine {
     e.scratch_capacity = 0;
     e.verify_rows = q.engine.most_verify;
     e.window_rows = q.engine.most_window;
+    e.host_logits_rows = 0;
+    e.penalties = .{};
     e.kit = null;
     e.scratch_rows = q.engine.grid_rows;
     e.d = d;

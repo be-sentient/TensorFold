@@ -23,7 +23,7 @@ pub const Shape = struct {
 
     pub fn init(rows: usize, segments: usize, record: bool, taps: bool, slots: u8) Shape {
         std.debug.assert(rows > 0 and rows <= @as(usize, if (record) Round.most_verify else Round.max_rows) and segments > 0 and segments <= rows);
-        const bucket: usize = if (rows == 1) 1 else if (rows <= 4) 4 else if (rows <= 8) 8 else std.mem.alignForward(usize, rows, 16);
+        const bucket = Round.verifyBucket(rows);
         const windows = std.math.ceilPowerOfTwo(usize, segments) catch unreachable;
         return .{ .total = @intCast(if (record) bucket else rows), .nseg = @intCast(if (record) windows else segments), .record = record, .prompt = !record, .taps = taps, .slots = slots };
     }

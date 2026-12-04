@@ -117,10 +117,10 @@ pub const Mtp = struct {
     pub const staged_len = meta_at + max_lanes * 4;
 
     pub fn init(gpa: std.mem.Allocator, io: std.Io, e: *E, dir: []const u8, capacity: usize) !*Mtp {
-        return initConfigured(gpa, io, e, dir, capacity, null, 0, null);
+        return initConfigured(gpa, io, e, dir, capacity, null, 0, 0, null);
     }
 
-    pub fn initConfigured(gpa: std.mem.Allocator, io: std.Io, e: *E, dir: []const u8, capacity: usize, requested_depth: ?u32, calibration_cache_bytes: usize, room: ?Room) !*Mtp {
+    pub fn initConfigured(gpa: std.mem.Allocator, io: std.Io, e: *E, dir: []const u8, capacity: usize, requested_depth: ?u32, calibration_cache_bytes: usize, extra_resident_bytes: usize, room: ?Room) !*Mtp {
         try weights.validateGeometry(e.g);
         const d = try gpa.create(Mtp);
         errdefer gpa.destroy(d);
@@ -133,7 +133,7 @@ pub const Mtp = struct {
         d.depth = @min(d.depth, max_drafts);
         d.batch = try platform.environment.read(bool, "TF_MTP_BATCH", true);
         try d.initializeMemorySizes();
-        try memory.check(gpa, io, e.g, dir, d.scratch_bytes, d.ring_bytes, calibration_cache_bytes, room);
+        try memory.check(gpa, io, e.g, dir, d.scratch_bytes, d.ring_bytes, calibration_cache_bytes, extra_resident_bytes, room);
         d.mod = try cuda.Module.load(e.d, cuda.kernels.qwen36_mtp);
         errdefer d.mod.unload();
         d.dmod = try cuda.Module.load(e.d, cuda.kernels.qwen35_draft);

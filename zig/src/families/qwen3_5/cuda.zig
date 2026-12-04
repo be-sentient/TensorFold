@@ -28,6 +28,9 @@ test {
     _ = @import("cuda_prompt.zig");
     _ = @import("cuda_prompt_tail.zig");
     _ = @import("cuda_solo.zig");
+    _ = @import("cuda_scratch.zig");
+    _ = @import("cuda_engine_tail.zig");
+    _ = @import("cuda_native_plan.zig");
     _ = @import("cuda_forward.zig");
     _ = engine;
     _ = @import("cuda_modelopt.zig");
@@ -40,6 +43,8 @@ test {
     _ = @import("cuda_mtp_draw.zig");
     _ = @import("cuda_mtp_coupled_test.zig");
     _ = @import("cuda_mtp_budget.zig");
+    _ = @import("cuda_mtp_memory.zig");
+    _ = @import("cuda_host_embed.zig");
     _ = @import("cuda_mtp_bf16.zig");
     _ = @import("cuda_mtp_batch.zig");
     _ = config;

@@ -141,12 +141,13 @@ pub const Engine = struct {
     logits: u64,
     mt2: @import("cuda_mt2.zig").Mt2,
     routed: routed.Scratch = .{}, // qwen3_5_moe's routed rows
-    amax: u64, // the argmax slices' bests: most_verify rows of argmaxSlices(vocab) (f32, i32)
-    picks: u64, // drawRows' slice scratch: most_verify rows of cuda.sample.Draws.row_scratch
+    amax: u64, // the argmax slices' bests: verify_rows rows of argmaxSlices(vocab) (f32, i32)
+    picks: u64, // drawRows' slice scratch: verify_rows rows of cuda.sample.Draws.row_scratch
     // per-forward tables (ids, segments, rows' segment, parent and ancestors, the draws' rules) staged in pinned memory
     tables: DeviceBuffer,
     staged: cuda.HostBuffer,
     host_logits: cuda.HostBuffer,
+    host_logits_rows: usize = 0, // pinned logit rows allocated (starts at 1; grows lazily up to verify_rows)
     tokens: [most_verify]u32 = undefined, // kept rows' device draws
     penalties: @import("cuda_penalties.zig").Rows = .{}, // presence/frequency penalties
     graphs: std.AutoHashMapUnmanaged(u64, cuda.graph.Exec) = .empty, // captured forwards by Shape.key
@@ -170,10 +171,10 @@ pub const Engine = struct {
     pub const mpos_at = Round.mpos_at;
     const tables_len = Round.bytes;
     pub fn init(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize) !*Engine {
-        return initStage(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, null);
+        return initStage(gpa, io, ctx, dir, kv8, fit, prompt_rows_limit, most_verify, null);
     }
     /// One engine, or with `span` a pipeline stage holding only its layers' weights and state (RFC #2005).
-    pub fn initStage(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, span: ?stage_fwd.Span) !*Engine {
+    pub fn initStage(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: []const u8, kv8: bool, fit: ?hosted.Fit, prompt_rows_limit: usize, verify_rows_limit: usize, span: ?stage_fwd.Span) !*Engine {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         const started = profile.now(io);
         const g = try stage_fwd.geometry(try Geometry.read(gpa, io, dir), span);
@@ -194,12 +195,12 @@ pub const Engine = struct {
         e.d = d;
         e.g = g;
         e.geo = .{ .hid = @intCast(g.hidden), .nk = @intCast(g.k_heads), .nv = @intCast(g.v_heads), .qh = @intCast(g.q_heads), .kvh = @intCast(g.kv_heads), .nl = @intCast(g.deltas()) };
-        e.verify_rows = most_verify;
+        e.verify_rows = try scratch_memory.resolveVerifyRows(g, verify_rows_limit);
         e.kv8 = kv8;
         e.attention_all_rows = try @import("cuda_attention.zig").allRows();
         e.rope_table = 0; // plain rope until cuda_rope.zig uploads a YaRN table (the engine starts undefined)
         e.rope_buf = null;
-        e.window_rows = most_window;
+        e.window_rows = @min(most_window, e.verify_rows);
         e.arena_at = 0;
         e.scratch_buf = null;
         e.scratch_capacity = 0;
@@ -308,7 +309,6 @@ pub const Engine = struct {
         try e.stream.synchronize();
         recurrent.completed(e);
     }
-
     pub fn deinit(e: *Engine) void {
         recurrent.shutdown(e);
         @import("cuda_rope_table.zig").free(e);
@@ -322,7 +322,7 @@ pub const Engine = struct {
         e.scratch_buf = null;
         e.scratch_capacity = 0;
         e.penalties.deinit(e.gpa);
-        e.host_logits.free();
+        @import("cuda_engine_tail.zig").freeHostLogits(e);
         e.staged.free();
         e.tables.free();
         hosted.release(e);
@@ -441,7 +441,7 @@ pub const Engine = struct {
     /// Refuse the whole frame before settling any prior window or launching work.
     pub fn admit(e: *const Engine, parts: []const Part, ids: []const u32, keep: Keep) !void {
         const g = e.g;
-        if (!geometry.supported(g, ids.len, !keep.verifies(), most_verify)) return error.UnsupportedQwenGeometry;
+        if (!geometry.supported(g, ids.len, !keep.verifies(), if (keep.verifies()) most_verify else @min(most_verify, e.verify_rows))) return error.UnsupportedQwenGeometry;
         var total: usize = 0;
         if (parts.len == 0 or parts.len > max_segs) return error.InvalidQwenSegments;
         for (parts, 0..) |p, index| {
@@ -470,10 +470,12 @@ pub const Engine = struct {
     }
     /// One forward over `parts`' windows, with every input admitted before an unkept verify is settled.
     pub fn forward(e: *Engine, parts: []const Part, ids: []const u32, keep: Keep) !void {
+        errdefer e.penalties.clear();
         const total = ids.len;
         try e.admit(parts, ids, keep);
         try scratch_memory.requireCapacity(e.scratch_capacity, total);
         if (!keep.verifies() and e.int8.on and total > e.int8.capacity) return error.PromptInt8CapacityExceeded;
+        if (e.g.heads and (keep == .logits or keep == .last)) try @import("cuda_engine_tail.zig").ensureHostLogits(e, if (keep.verifies()) total else 1);
         e.mtp_prompt.epoch +%= 1;
         const g = e.g;
         const record = keep.verifies();
@@ -570,6 +572,7 @@ pub const Engine = struct {
             .rows => {}, // the rows stay in `x` for the readout that runs next on the stream
             .none => {}, // nothing to copy back
             .logits, .last => {
+                try @import("cuda_engine_tail.zig").ensureHostLogits(e, heads);
                 const out = e.host_logits.bytes[0 .. heads * g.vocab * 2];
                 try e.d.check(e.d.api.cuMemcpyDtoHAsync_v2(out.ptr, e.logits, out.len, e.stream.handle), "cuMemcpyDtoHAsync");
                 try e.stream.synchronize();

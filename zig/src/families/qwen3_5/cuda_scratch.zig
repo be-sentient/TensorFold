@@ -9,6 +9,8 @@ const head_dim = geometry.head_dim;
 const max_rows = Round.max_rows;
 const most_verify = Round.most_verify;
 const max_chunks = 64;
+/// Minimum verify scratch rows: warmCache's 3-row tree captures in the 4-row bucket.
+pub const min_verify: usize = 4;
 
 pub const Mode = enum { measure, allocate };
 
@@ -18,6 +20,19 @@ pub fn aligned(n: usize) usize {
 
 pub fn argmaxSlices(vocab: usize) usize {
     return (vocab + 4095) / 4096;
+}
+
+/// Validate `verify_rows` and round up to its captured bucket ceiling (never past `most_verify`).
+pub fn verifyScratchRows(verify_rows: usize) !usize {
+    if (verify_rows == 0 or verify_rows > most_verify) return error.InvalidScratchRows;
+    return Round.verifyBucket(verify_rows);
+}
+
+/// Startup `verify_rows`: at least `min_verify`, keeping `most_verify` when odd groups use decode partials.
+pub fn resolveVerifyRows(g: geometry.Geometry, requested: usize) !usize {
+    const bucketed = try verifyScratchRows(requested);
+    if ((g.q_heads / g.kv_heads) % 2 != 0) return most_verify;
+    return @max(min_verify, bucketed);
 }
 
 /// Measure or carve row-dependent forward scratch and fixed verify buffers.
@@ -71,15 +86,16 @@ pub fn scratch(e: anytype, rows: usize, mode: Mode) !usize {
     inline for (.{ "gate", "up", "act" }) |name| @field(e, name) = try t.alloc(rows * g.intermediate * 2);
     t.past(&.{ delta, attention });
     // the decode partials: verify rows only (a prompt chunk's attention runs cuda_prompt_attention's tiles)
-    const partials = most_verify * g.q_heads * max_chunks;
-    e.pm = try t.alloc(partials * 4);
-    e.pl = try t.alloc(partials * 4);
-    e.po = try t.alloc(partials * head_dim * 4);
+    const verify = try verifyScratchRows(e.verify_rows);
+    const partials = try std.math.mul(usize, try std.math.mul(usize, verify, g.q_heads), max_chunks);
+    e.pm = try t.alloc(try std.math.mul(usize, partials, 4));
+    e.pl = try t.alloc(try std.math.mul(usize, partials, 4));
+    e.po = try t.alloc(try std.math.mul(usize, try std.math.mul(usize, partials, head_dim), 4));
     // a stage without the head keeps no logits
-    e.logits = if (g.heads) try t.alloc(most_verify * g.vocab * 2) else 0;
+    e.logits = if (g.heads) try t.alloc(try std.math.mul(usize, try std.math.mul(usize, verify, g.vocab), 2)) else 0;
     if (g.moe()) e.routed = try routed.Scratch.carve(&t, g, rows);
-    e.amax = if (g.heads) try t.alloc(most_verify * argmaxSlices(g.vocab) * 8) else 0;
-    e.picks = if (g.heads) try t.alloc(most_verify * cuda.sample.Draws.row_scratch) else 0;
+    e.amax = if (g.heads) try t.alloc(try std.math.mul(usize, try std.math.mul(usize, verify, argmaxSlices(g.vocab)), 8)) else 0;
+    e.picks = if (g.heads) try t.alloc(try std.math.mul(usize, verify, cuda.sample.Draws.row_scratch)) else 0;
     return t.total;
 }
 
@@ -118,6 +134,85 @@ test "scratch startup capacity refuses rows beyond its reserved ceiling" {
         try std.testing.expectEqual(want, growthCapacity(0, @max(rows, most_verify), mainGrowthCeiling(rows, most_verify)));
         try std.testing.expectEqual(want, growthCapacity(most_verify, rows, rows)); // the INT8 workspace's growth
     };
+}
+
+test "verify scratch: pm/pl/po/logits/amax/picks scale with verify_rows and save exact bytes on Qwen3.5-4B" {
+    const Engine = @import("cuda_engine.zig").Engine;
+    const Shape = @import("cuda_shapes.zig").Shape;
+    var g: geometry.Geometry = .{
+        .hidden = 2560,
+        .intermediate = 9216,
+        .layers = 32,
+        .vocab = 248320,
+        .k_heads = 16,
+        .v_heads = 32,
+        .q_heads = 16,
+        .kv_heads = 4,
+        .eps = 1e-6,
+        .tied = false,
+        .context = 262144,
+        .linear = @splat(true),
+    };
+    for (0..g.layers) |i| g.linear[i] = (i + 1) % 4 != 0;
+
+    // Bucket helper agrees with captured verify shapes across the full 1..128 envelope.
+    for (1..most_verify + 1) |r| {
+        const want: usize = Shape.init(r, 1, true, false, 1).total;
+        try std.testing.expectEqual(want, try verifyScratchRows(r));
+    }
+    try std.testing.expectError(error.InvalidScratchRows, verifyScratchRows(0));
+    try std.testing.expectError(error.InvalidScratchRows, verifyScratchRows(most_verify + 1));
+
+    var totals: [3]usize = undefined;
+    for ([_]usize{ 128, 64, 4 }, 0..) |vr, idx| {
+        var e: Engine = undefined;
+        e.g = g;
+        e.verify_rows = vr;
+        e.scratch_buf = .{ .d = undefined, .ptr = 0x100000, .len = 1 << 31 };
+        const measured = try scratch(&e, 4096, .measure);
+        const allocated = try scratch(&e, 4096, .allocate);
+        try std.testing.expectEqual(measured, allocated);
+        totals[idx] = measured;
+        // Every verify pointer is 256-byte aligned and spaced by the right-sized verify row count.
+        const partials = vr * g.q_heads * max_chunks;
+        try std.testing.expectEqual(aligned(partials * 4), e.pl - e.pm);
+        try std.testing.expectEqual(aligned(partials * 4), e.po - e.pl);
+        try std.testing.expectEqual(aligned(partials * head_dim * 4), e.logits - e.po);
+        try std.testing.expectEqual(aligned(vr * g.vocab * 2), e.amax - e.logits);
+        try std.testing.expectEqual(aligned(vr * argmaxSlices(g.vocab) * 8), e.picks - e.amax);
+        try std.testing.expectEqual(e.scratch_buf.?.ptr + measured, e.picks + aligned(vr * cuda.sample.Draws.row_scratch));
+    }
+    // Exact Qwen3.5-4B verify scratch savings vs 128 rows: 95.34 MiB (at 64) and 184.72 MiB (at 4).
+    try std.testing.expectEqual(@as(usize, 99_973_632), totals[0] - totals[1]);
+    try std.testing.expectEqual(@as(usize, 193_698_816), totals[0] - totals[2]);
+
+    // Non-head pipeline stage omits logits/amax/picks and still right-sizes pm/pl/po.
+    var headless: Engine = undefined;
+    headless.g = g;
+    headless.g.heads = false;
+    headless.verify_rows = 4;
+    headless.scratch_buf = .{ .d = undefined, .ptr = 0x100000, .len = 1 << 31 };
+    const headless_bytes = try scratch(&headless, 4096, .allocate);
+    try std.testing.expectEqual(@as(u64, 0), headless.logits);
+    try std.testing.expectEqual(@as(u64, 0), headless.amax);
+    try std.testing.expectEqual(@as(u64, 0), headless.picks);
+    try std.testing.expect(headless_bytes < totals[2]);
+
+    // Invalid verify_rows rejected before carving; odd GQA groups keep most_verify for prompt fallbacks.
+    var bad: Engine = undefined;
+    bad.g = g;
+    bad.verify_rows = 0;
+    try std.testing.expectError(error.InvalidScratchRows, scratch(&bad, 64, .measure));
+    bad.verify_rows = most_verify + 1;
+    try std.testing.expectError(error.InvalidScratchRows, scratch(&bad, 64, .measure));
+    try std.testing.expectEqual(@as(usize, min_verify), try resolveVerifyRows(g, 1));
+    try std.testing.expectEqual(@as(usize, 64), try resolveVerifyRows(g, 64));
+    try std.testing.expectEqual(@as(usize, 128), try resolveVerifyRows(g, 128));
+    var odd = g;
+    odd.q_heads = 3;
+    odd.kv_heads = 1;
+    try std.testing.expectEqual(@as(usize, most_verify), try resolveVerifyRows(odd, 4));
+    try std.testing.expectEqual(@as(usize, most_verify), try resolveVerifyRows(odd, 64));
 }
 
 /// Ensure scratch is allocated during startup, before any request forward uses it.
