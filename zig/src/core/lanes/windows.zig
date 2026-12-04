@@ -76,9 +76,10 @@ pub fn plan(e: *Engine, s: *Stream, copied: ?Copy) !Plan {
         p.forced = forced;
         p.tokens = forced;
     } else {
+        const extend_head = !e.cfg.root_copies and e.alone and e.cfg.context_copies and queued != null and queued.?.count > 0;
         var copy: Copy = .{};
-        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposal(e, s);
-        const extend = !e.cfg.root_copies and e.alone and e.cfg.context_copies and !copy.recalled and queued != null and queued.?.count > 0;
+        if (copied) |c| copy = c else if (s.drafts) copy = try copyProposalFor(e, s, extend_head);
+        const extend = extend_head and !copy.recalled;
         if (!extend and lone_copy.enabled(e, s)) {
             const keep = try lone_copy.rows(e, s, copy, true);
             copy.tokens = copy.tokens[0..keep];
@@ -212,13 +213,18 @@ fn headTrunk(e: *Engine, s: *Stream, p: Plan, levels: usize) !?fill.Trunk {
 
 /// A copy from the context backed by `enter_match` ids (Python `_copy_proposal`), else Recall's when it should pay.
 pub fn copyProposal(e: *Engine, s: *Stream) !Copy {
+    return copyProposalFor(e, s, false);
+}
+
+fn copyProposalFor(e: *Engine, s: *Stream, extend_head: bool) !Copy {
     if (e.cfg.max_copy == 0 or s.force.items.len > 0 or (e.cfg.root_copies and s.root_copy_miss)) return .{};
-    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.first_copy) else e.cfg.first_copy;
+    const width: u32 = if (e.alone) (s.copy_width orelse e.cfg.lone_first_copy) else e.cfg.first_copy;
     const most = @min(@as(i64, width), s.draftRoom() - 1);
     if (s.proposer) |p| if (!e.alone or e.cfg.lone_copies) {
+        const full = @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1);
         // a priced proposer's drafts are as it gives them, its none too: no width, length or match gate, no Recall
-        if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, @min(@as(i64, e.cfg.max_copy), s.draftRoom() - 1)) catch &.{} };
-        const copied = p.proposeAfter(s.context.items, &.{}, most) catch &.{};
+        if (p.vtable.priced) return .{ .tokens = p.propose(s.context.items, full) catch &.{} };
+        const copied = p.proposeAfter(s.context.items, &.{}, if (extend_head) full else most) catch &.{};
         const least: usize = if (e.alone and e.cfg.context_copies) 1 else 2;
         if (copied.len >= least and p.lastMatch() >= e.cfg.enter_match) return .{ .tokens = copied };
     };
