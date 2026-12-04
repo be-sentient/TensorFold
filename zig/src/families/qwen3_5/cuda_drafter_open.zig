@@ -50,9 +50,11 @@ fn selectDrafterDirectory(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, d
 /// --drafter's directory over engine `p`: DFlash2 by config, else a checkpoint with a usable MTP head.
 pub fn openDrafter(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !Opened {
     const l: *Lanes = @ptrCast(@alignCast(p));
-    const kind = try selectDrafterDirectory(gpa, io, dir, l.mtp_drafts);
+    const declared_doc = draft_config.readDeclared(gpa, io, dir);
+    defer if (declared_doc) |doc| doc.deinit();
+    const kind = try selectDrafter(declared_doc != null, mtp_weights.hasHead(gpa, io, dir), l.mtp_drafts);
     return switch (kind) {
-        .dflash => openDFlash(gpa, io, p, dir, bits),
+        .dflash => openDFlash(gpa, io, p, dir, bits, declared_doc.?.value),
         .mtp => openMtp(gpa, io, p, dir, bits),
     };
 }
@@ -64,13 +66,13 @@ pub fn prepareDFlashInt8(e: anytype, allow_prompt_int8: bool, dc: draft_config.C
 }
 
 /// The DFlash2 drafter in `dir` over engine `p`, 4-bit only, and the target's windows timed for the round loop.
-fn openDFlash(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8) !Opened {
+fn openDFlash(gpa: std.mem.Allocator, io: std.Io, p: *anyopaque, dir: []const u8, bits: u8, config_root: std.json.Value) !Opened {
     if (bits != 4) return error.DrafterBitsUnsupported;
     const l: *Lanes = @ptrCast(@alignCast(p));
     if (l.e.g.exl3 and l.e.g.moe()) return error.Exl3DrafterUnsupported; // a dense checkpoint drafts as an MLX one
     if (l.caches.count() != 0 or l.pool.items.len != 0) return error.TapsAfterStreams;
-    // Parse config.json once so W4A8 reservation and DSpine table projection use the same `dc.rank`.
-    const dc = try draft_config.Config.read(gpa, io, dir, l.e.g);
+    // Reuse the single parsed config.json tree so selection, W4A8 reservation, and Draft.init share `dc`.
+    const dc = try draft_config.Config.parseValue(config_root, l.e.g);
     const int8_enabled = try prepareDFlashInt8(l.e, l.prompt_int8, dc);
     errdefer if (int8_enabled) l.e.int8.deinit();
     const d = try Draft.init(gpa, io, l.e, dir, dc);
@@ -354,11 +356,22 @@ test "DSpine open parses config.json once and hands the same Config to W4A8 rese
     ;
     try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = dspine_json });
     const g = fixtureGeometry();
-    const dc = try draft_config.Config.read(a, io, root, g);
-    // Delete config.json immediately: both reservation and Draft.init operate solely on `dc`.
+    // Single readDeclared call drives format selection, Config.parseValue, W4A8 reservation, and Draft.init.
+    const declared_doc = draft_config.readDeclared(a, io, root) orelse return error.TestUnexpectedResult;
+    defer declared_doc.deinit();
+    // Delete config.json immediately: selection, parseValue, reservation, and Draft.init never touch disk again.
     try tmp.dir.deleteFile(io, "config.json");
+    try std.testing.expectEqual(DrafterKind.dflash, try selectDrafter(true, false, null));
+    const dc = try draft_config.Config.parseValue(declared_doc.value, g);
     try std.testing.expectEqual(draft_config.Config.Kind.dspine, dc.kind);
     try std.testing.expectEqual(@as(usize, 64), dc.rank);
+
+    // Absent config.json returns null (falling through to MTP); malformed dflash_config returns BadDraftConfig.
+    try std.testing.expect(draft_config.readDeclared(a, io, root) == null);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = "{\"dflash_config\":{\"block_size\":8}}" });
+    const bad_doc = draft_config.readDeclared(a, io, root) orelse return error.TestUnexpectedResult;
+    defer bad_doc.deinit();
+    try std.testing.expectError(error.BadDraftConfig, draft_config.Config.parseValue(bad_doc.value, g));
 
     const Stub = struct {
         var allocs: usize = 0;

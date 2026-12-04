@@ -59,11 +59,16 @@ pub const Config = struct {
     pub fn parse(gpa: std.mem.Allocator, bytes: []const u8, target: engine.Geometry) !Config {
         const doc = try std.json.parseFromSlice(std.json.Value, gpa, bytes, .{});
         defer doc.deinit();
-        if (doc.value != .object) return error.BadDraftConfig;
-        const o = doc.value.object;
+        return parseValue(doc.value, target);
+    }
+
+    /// Parse a previously decoded `config.json` DOM without rereading or reparsing the file.
+    pub fn parseValue(root: std.json.Value, target: engine.Geometry) !Config {
+        if (root != .object) return error.BadDraftConfig;
+        const o = root.object;
         const d = (o.get("dflash_config") orelse return error.BadDraftConfig);
         if (d != .object) return error.BadDraftConfig;
-        if (@import("core").dspine.declared(doc.value)) return @import("cuda_dspine_config.zig").parse(doc.value, target);
+        if (@import("core").dspine.declared(root)) return @import("cuda_dspine_config.zig").parse(root, target);
         var c: Config = .{
             .hidden = try int(o, "hidden_size"),
             .intermediate = try int(o, "intermediate_size"),
@@ -128,15 +133,25 @@ pub fn plainRope(o: std.json.ObjectMap) !std.json.ObjectMap {
     return rope.object;
 }
 
+/// Read and parse `dir/config.json` once if it declares a top-level `dflash_config`; otherwise null.
+pub fn readDeclared(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) ?std.json.Parsed(std.json.Value) {
+    const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return null;
+    defer gpa.free(path);
+    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return null;
+    defer gpa.free(bytes);
+    const doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{ .allocate = .alloc_always }) catch return null;
+    if (doc.value != .object or doc.value.object.get("dflash_config") == null) {
+        doc.deinit();
+        return null;
+    }
+    return doc;
+}
+
 /// Whether `dir`'s config.json declares a DFlash2 draft (a top-level dflash_config); no readable object: not one.
 pub fn declared(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) bool {
-    const path = std.fs.path.join(gpa, &.{ dir, "config.json" }) catch return false;
-    defer gpa.free(path);
-    const bytes = std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(1 << 20)) catch return false;
-    defer gpa.free(bytes);
-    const doc = std.json.parseFromSlice(std.json.Value, gpa, bytes, .{}) catch return false;
-    defer doc.deinit();
-    return doc.value == .object and doc.value.object.get("dflash_config") != null;
+    const doc = readDeclared(gpa, io, dir) orelse return false;
+    doc.deinit();
+    return true;
 }
 
 /// A size, count or divisor: positive, so a zero can't reach a remainder or an empty allocation.
