@@ -22,6 +22,7 @@ pub const Model = struct {
 
     exact_width: u32 = 1, // the widest window that reproduces one-token steps bit for bit
     first_copy_rows: u32 = 0, // a lone stream's first copy window (0: the exact width)
+    lone_first_copy_rows: u32 = 0, // a lone standalone copy window's initial rows (0: uses first_copy_rows)
     gpu_tokens: bool = false, // one-token rounds may run a step ahead (pipelined)
     mtp: bool = false, // a draft head is loaded
     speculate: bool = false, // the head can draft from a verify's rows
@@ -73,6 +74,7 @@ pub const Config = struct {
     max_copy: u32,
     own_copy_rates: bool = false, // Model.own_copy_rates
     first_copy: u32,
+    lone_first_copy: u32,
     base_width: u32,
     family_mtp: bool,
     speculate_early: bool,
@@ -127,6 +129,10 @@ pub const Config = struct {
         const max_copy = if (m.copy_drafts) width - 1 else 0;
         const first_rows: i64 = if (m.first_copy_rows != 0) m.first_copy_rows else width;
         const first_copy: u32 = @intCast(@max(1, @min(@as(i64, max_copy), first_rows - 1)));
+        const lone_first_copy: u32 = if (m.lone_first_copy_rows != 0)
+            @intCast(@max(1, @min(@as(i64, max_copy), @as(i64, m.lone_first_copy_rows) - 1)))
+        else
+            first_copy;
         const prior = if (m.draft_prior.len > 0) m.draft_prior else &default_prior;
         const streams = (width >= 2 or m.plain_share) and m.streams_exact and m.hidden_rows;
         const batch_rows: u32 = if (m.batch_rows != 0) m.batch_rows else 32;
@@ -163,6 +169,7 @@ pub const Config = struct {
             .max_copy = max_copy,
             .own_copy_rates = m.own_copy_rates,
             .first_copy = first_copy,
+            .lone_first_copy = lone_first_copy,
             .base_width = @min(width, first_copy + 1),
             .family_mtp = m.mtp and width >= 2 and m.speculate,
             .speculate_early = m.speculate_early and !(m.root_copies and m.copy_drafts),
@@ -219,10 +226,16 @@ test "setup derives widths like Python" {
     var c = try Config.init(gpa, .{ .exact_width = 64, .first_copy_rows = 16, .gpu_tokens = true, .mtp = true, .speculate = true, .drafts = 4, .hidden_rows = true, .batch_rows = 128, .max_streams = 64 }, 64, 63);
     defer c.deinit(gpa);
     try std.testing.expectEqual(@as(u32, 15), c.first_copy);
+    try std.testing.expectEqual(@as(u32, 15), c.lone_first_copy);
     try std.testing.expectEqual(@as(u32, 16), c.base_width);
     try std.testing.expectEqual(@as(u32, 4), c.most_drafts);
     try std.testing.expect(c.family_mtp and c.family_streams);
     try std.testing.expectEqual(@as(f64, 0.15), c.k.depth_rate);
+    var lone = try Config.init(gpa, .{ .exact_width = 64, .lone_first_copy_rows = 16, .hidden_rows = true, .batch_rows = 128, .max_streams = 64 }, 64, 63);
+    defer lone.deinit(gpa);
+    try std.testing.expectEqual(@as(u32, 63), lone.first_copy);
+    try std.testing.expectEqual(@as(u32, 15), lone.lone_first_copy);
+    try std.testing.expectEqual(@as(u32, 64), lone.base_width);
     var steady = try Config.init(gpa, .{ .exact_width = 16, .mtp = true, .speculate = true, .drafts = 4, .depth_rate = 0.08 }, 16, 15);
     defer steady.deinit(gpa);
     try std.testing.expectEqual(@as(f64, 0.08), steady.k.depth_rate);

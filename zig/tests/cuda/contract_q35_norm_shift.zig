@@ -31,6 +31,19 @@ fn served(comptime n: usize, comptime k: usize) []const c.Shape {
     };
 }
 
+const norm_served = [_]c.Shape{
+    .{ .rows = 1, .n = 4096, .k = 4096 },
+    .{ .rows = 17, .n = 4096, .k = 4096 },
+    .{ .rows = 33, .n = 4096, .k = 4096 },
+    .{ .rows = 65, .n = 4096, .k = 4096 },
+    .{ .rows = 4096, .n = 4096, .k = 4096 },
+    .{ .rows = 1, .n = 2560, .k = 2560 },
+    .{ .rows = 17, .n = 2560, .k = 2560 },
+    .{ .rows = 33, .n = 2560, .k = 2560 },
+    .{ .rows = 65, .n = 2560, .k = 2560 },
+    .{ .rows = 4096, .n = 2560, .k = 2560 },
+};
+
 pub fn spec(which: Which, control: bool) c.Spec {
     const name = switch (which) {
         .norm => "cuda q35 norm shift (tf_q35_norm_shift, no residual)",
@@ -52,7 +65,7 @@ pub fn spec(which: Which, control: bool) c.Spec {
         .in_place = which == .residual,
         .tiles = .{ .{ .size = 16 }, .{}, .{} },
         .served = switch (which) {
-            .norm, .residual => served(4096, 4096),
+            .norm, .residual => &norm_served,
             .query => served(16 * 256, 256),
             .key => served(4 * 256, 256),
         },
@@ -121,8 +134,11 @@ pub const Case = struct {
     }
 
     pub fn prepare(self: *Case, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
-        const first = spec(self.which, self.control).served[0];
-        if (shape.rows == 0 or shape.rows > 4096 or shape.n != first.n or shape.k != first.k) return false;
+        if (shape.rows == 0 or shape.rows > 4096) return false;
+        const ok = for (spec(self.which, self.control).served) |s| {
+            if (shape.n == s.n and shape.k == s.k) break true;
+        } else false;
+        if (!ok) return false;
         release(self);
         const a = self.arena.allocator();
         self.shape = shape;

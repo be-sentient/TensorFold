@@ -75,7 +75,7 @@ __device__ __forceinline__ void norm_rows(__nv_bfloat16* __restrict__ H, const _
     const size_t row = blockIdx.x;
     const int t = threadIdx.x;
     const int E = D / 256;
-    if ((E & 3) == 0) {
+    if ((E & 1) == 0) {
         // h + r and w * (h * inv) move 8 entries a lane through xrow; the squares keep a thread's E entries in order
         uint4 wv[4];
 #pragma unroll
@@ -132,7 +132,7 @@ __device__ __forceinline__ void norm_rows(__nv_bfloat16* __restrict__ H, const _
         for (int g = t; g < D / 64; g += blockDim.x) XS[row * (D / 64) + g] = group_sum(xrow + g * 64);
         return;
     }
-    // E not a multiple of 4: a thread's entries one at a time
+    // E odd: a thread's entries one at a time
     float hv[MAXE];
     float ss = 0.0f;
 #pragma unroll
